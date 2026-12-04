@@ -79,6 +79,15 @@ header select { padding: 5px 8px; border-radius: 10px; border: 0; background: va
 #diag .tabs button { border: 0; background: none; color: var(--muted); padding: 5px 10px; border-radius: 10px; font-weight: 500; }
 #diag .tabs button.on { background: var(--user); color: var(--accent); }
 #diag pre { flex: 1; margin: 0; padding: 10px; overflow: auto; font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
+#diagAuth { flex: 1; overflow: auto; padding: 12px; font-size: 13px; }
+#diagAuth .big { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 10px; }
+#diagAuth .big .dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+#diagAuth .ok { background: #22c55e; } #diagAuth .warn { background: #f59e0b; } #diagAuth .bad { background: #ef4444; }
+#diagAuth .muted { background: var(--muted); }
+#diagAuth dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0 0 12px; }
+#diagAuth dt { color: var(--muted); } #diagAuth dd { margin: 0; word-break: break-all; }
+#diagAuth .err { color: #ef4444; white-space: pre-wrap; word-break: break-word; }
+#diagAuth .row { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
 
 .msg { margin: 0 0 12px; display: flex; flex-direction: column; align-items: flex-start; }
 .msg.user { align-items: flex-end; }
@@ -182,10 +191,12 @@ textarea { flex: 1; border: 0; outline: 0; resize: none; background: transparent
       <div class="tabs">
         <button data-tab="stderr" class="on">stderr агента</button>
         <button data-tab="events">все события</button>
+        <button data-tab="auth">токен / API</button>
         <span style="flex:1"></span>
         <button id="diagClose">✕</button>
       </div>
       <pre id="diagText"></pre>
+      <div id="diagAuth" hidden></div>
     </div>
   </div>
   <footer>
@@ -603,12 +614,72 @@ function updateDiag() {
   diagTimer = null;
   const n = view ? view.stderr.length : 0;
   $("diagBtn").textContent = "Диагностика" + (n ? " (" + n + ")" : "");
-  if (!view || !$("diag").classList.contains("open")) return;
-  const pre = $("diagText"), stick = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+  if (!$("diag").classList.contains("open")) return;
+  const pre = $("diagText"), auth = $("diagAuth");
+  if (diagTab === "auth") { pre.hidden = true; auth.hidden = false; return refreshAuth(); }
+  pre.hidden = false; auth.hidden = true;
+  if (!view) { pre.textContent = "(выберите сессию)"; return; }
+  const stick = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
   pre.textContent = diagTab === "stderr"
     ? (view.stderr.join("") || "(stderr агента пуст)")
     : view.events.slice(-400).map((e) => (e.id || "-") + " " + new Date((e._meta || {}).serverTimestamp || Date.now()).toLocaleTimeString() + " " + e.type + " " + JSON.stringify(e.data).slice(0, 600)).join("\n");
   if (stick) pre.scrollTop = pre.scrollHeight;
+}
+
+function fmtLeft(sec) {
+  if (sec == null) return "срок неизвестен";
+  if (sec <= 0) return "истёк";
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return (m ? m + " мин " : "") + s + " с";
+}
+
+// делегирование: кнопка «Обновить токен» переживает перерисовку панели
+$("diagAuth").onclick = (e) => { if (e.target && e.target.id === "authRefresh") refreshAuth(true); };
+let authBusy = false;
+async function refreshAuth(force) {
+  const box = $("diagAuth");
+  if (authBusy && !force) return;  // не затирать панель во время ручного обновления
+  authBusy = true;
+  try {
+    if (force) { box.innerHTML = "обновляю токен…"; await api("POST", "/auth/refresh"); }
+    const d = await api("GET", "/auth/status");
+    if (!d.enabled) {
+      box.innerHTML = '<div class="big"><span class="dot muted"></span>Managed-режим выключен</div>'
+        + '<p class="muted">Сервер запущен с <code>--desktop-auth off</code> или без файла токена. '
+        + 'Токен агенту не передаётся (режим старого CLI).</p>';
+      return;
+    }
+    const left = d.secondsLeft;
+    let cls = "ok", label = "API: подключено, токен активен";
+    if (d.lastError) { cls = "bad"; label = "API: ошибка"; }
+    else if (!d.tokenPresent) { cls = "bad"; label = "Токен не получен"; }
+    else if (d.expired) { cls = "bad"; label = "Токен истёк"; }
+    else if (d.expiringSoon) { cls = "warn"; label = "Токен скоро истечёт"; }
+    else if (!d.configLoaded) { cls = "warn"; label = "Токен есть, конфигурация не загружена"; }
+    const srcMap = { file: "файл десктопа", self_refresh: "самообновление", none: "—" };
+    const rows = [
+      ["Срок токена", fmtLeft(left) + (d.expiresAt ? " (до " + new Date(d.expiresAt).toLocaleTimeString() + ")" : "")],
+      ["Источник токена", srcMap[d.source] || d.source],
+      ["Самообновление", d.selfRefresh === "auto" ? "включено (device_code)" : "выключено"],
+      ["device_code", d.deviceCodePresent ? "есть" : "нет"],
+      ["Подключение к API", d.configUrl || "—"],
+      ["Конфигурация", d.configLoaded ? "загружена" : "не загружена"],
+      ["Модели", (d.models && d.models.join(", ")) || "—"],
+      ["Учётка", d.login || "—"],
+      ["Доступы (scope)", (d.scope && d.scope.join(", ")) || "—"],
+      ["Файл токена", d.credsFile || "—"],
+      ["Последнее обновление", d.lastRefreshAt ? new Date(d.lastRefreshAt).toLocaleTimeString() : "—"],
+    ];
+    box.innerHTML = '<div class="big"><span class="dot ' + cls + '"></span>' + esc(label) + "</div>"
+      + '<div class="row"><button class="btn small" id="authRefresh">Обновить токен сейчас</button></div>'
+      + "<dl>" + rows.map(([k, v]) => "<dt>" + esc(k) + "</dt><dd>" + esc(String(v)) + "</dd>").join("") + "</dl>"
+      + (d.lastError ? '<div class="err">Последняя ошибка:\n' + esc(d.lastError) + "</div>" : "");
+  } catch (e) {
+    box.innerHTML = '<div class="big"><span class="dot bad"></span>Не удалось получить статус</div><div class="err">'
+      + esc(String(e && e.message || e)) + "</div>";
+  } finally {
+    authBusy = false;
+  }
 }
 $("diagBtn").onclick = () => { $("diag").classList.toggle("open"); updateDiag(); };
 $("diagClose").onclick = () => $("diag").classList.remove("open");
@@ -618,6 +689,8 @@ document.querySelectorAll("#diag .tabs [data-tab]").forEach((b) => b.onclick = (
   updateDiag();
 });
 setInterval(() => { if (view && view.stderr.length) updateDiag(); }, 2000);
+// пока открыта вкладка «токен / API» — опрашиваем статус (счётчик срока, ошибки)
+setInterval(() => { if ($("diag").classList.contains("open") && diagTab === "auth") refreshAuth(); }, 5000);
 
 // ---------- действия ----------
 async function newSession() {
