@@ -116,8 +116,9 @@ class DesktopAuth:
                  base_command: Optional[List[str]] = None,
                  log: Optional[Callable[[str], None]] = None):
         self.creds_file = os.path.expanduser(creds_file)
-        # config-url: явный → автоопределение из configUrl.txt рядом с бинарём → публичный по умолчанию
-        self.config_url = config_url or discover_config_url(base_command)
+        # config-url определяется лениво (нужен токен для iss); явный аргумент имеет приоритет
+        self.config_url = config_url
+        self._base_command = base_command
         self.config_file = os.path.expanduser(config_file) if config_file else None
         self.plugin_version = plugin_version
         self.self_refresh = self_refresh  # off | auto
@@ -182,7 +183,8 @@ class DesktopAuth:
                 "selfRefresh": self.self_refresh,
                 "deviceCodePresent": bool(self._device_code),
                 "configLoaded": self._config is not None,
-                "configUrl": self._config_url_resolved or self.config_url,
+                "configUrl": (self._config_url_resolved or self.config_url
+                              or (self._resolve_config_url() if self._token else None)),
                 "models": self._config_models(),
                 "login": self._payload.get("login"),
                 "scope": self._payload.get("scope"),
@@ -325,6 +327,23 @@ class DesktopAuth:
         self._expires_at = exp
 
     # --- внутреннее: конфигурация бэкенда ---------------------------------
+    def _resolve_config_url(self) -> str:
+        """config-эндпоинт: явный аргумент → iss из токена → configUrl.txt рядом с бинарём → публичный.
+
+        iss надёжнее всего: это издатель именно нашего токена (у Сбера — gigacode.sberbank.ru).
+        """
+        if self.config_url:
+            return self.config_url
+        if self._config_url_resolved:
+            return self._config_url_resolved
+        iss = self._payload.get("iss")
+        if isinstance(iss, str) and iss.startswith("https://"):
+            resolved = iss.rstrip("/") + "/api/v2/config"
+        else:
+            resolved = discover_config_url(self._base_command) or DEFAULT_CONFIG_URL
+        self._config_url_resolved = resolved
+        return resolved
+
     def _load_config(self) -> dict:
         if self.config_file:
             try:
@@ -332,10 +351,7 @@ class DesktopAuth:
                     return json.load(f)
             except (OSError, ValueError) as e:
                 raise CredentialsError("Не прочитать config {}: {}".format(self.config_file, e))
-        url = self.config_url or self._config_url_resolved or DEFAULT_CONFIG_URL
-        cfg = self._fetch_config(url)
-        self._config_url_resolved = url
-        return cfg
+        return self._fetch_config(self._resolve_config_url())
 
     def _fetch_config(self, url: str) -> dict:
         req = urllib.request.Request(url, headers={
@@ -367,7 +383,7 @@ class DesktopAuth:
     def _auth_endpoint(self) -> str:
         if self.auth_url:
             return self.auth_url
-        base = self.config_url or self._config_url_resolved or DEFAULT_CONFIG_URL
+        base = self._resolve_config_url()
         for suffix in ("/api/v2/config", "/config"):
             if base.endswith(suffix):
                 return base[: -len(suffix)] + "/api/v2/auth/plugin"
