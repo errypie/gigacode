@@ -43,8 +43,32 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import parse_qs, urlsplit
 
+from gigacode_auth import DEFAULT_CONFIG_URL, DesktopAuth
 from gigacode_runner import GigaCode, GigaCodeError, build_prompt
 from sessions import PERMISSION_POLICIES, ApiError, SessionManager, run_once
+
+
+def build_desktop_auth(args, base_command=None) -> Optional[DesktopAuth]:
+    """Создаёт DesktopAuth по аргументам, учитывая режим auto/on/off. None — managed-режим выключен."""
+    creds_file = os.path.expanduser(args.creds_file)
+    if args.desktop_auth == "off":
+        return None
+    if args.desktop_auth == "auto" and not os.path.exists(creds_file) and not args.config_file:
+        print("managed-режим выключен: файл токена {} не найден (--desktop-auth on — включить принудительно)"
+              .format(creds_file), flush=True)
+        return None
+    headers = {}
+    for h in args.auth_header:
+        name, sep, value = h.partition(":")
+        if not sep:
+            raise SystemExit("--auth-header: ожидается 'Имя: значение', получено {!r}".format(h))
+        headers[name.strip()] = value.strip()
+    return DesktopAuth(
+        creds_file=creds_file, config_url=args.config_url or None, config_file=args.config_file or None,
+        plugin_version=args.plugin_version or None, self_refresh=args.self_refresh,
+        auth_url=args.auth_url or None, auth_headers=headers, insecure=args.insecure,
+        refresh_buffer=args.token_refresh_buffer, base_command=base_command,
+        log=lambda t: print("[auth] {}".format(t), flush=True))
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MODEL_NAME = "gigacode"
@@ -268,6 +292,23 @@ class Handler(BaseHTTPRequestHandler):
             "approvalMode": m.approval_mode, "apiBackend": self.app.api_backend,
             "apiPermissionPolicy": self.app.api_permission, "permissionPolicies": list(PERMISSION_POLICIES),
         })
+
+    @route("GET", "/auth/status")
+    def auth_status(self):
+        auth = self.app.manager.auth
+        if auth is None:
+            return self._json(200, {"enabled": False})
+        return self._json(200, dict(enabled=True, **auth.status()))
+
+    @route("POST", "/auth/refresh")
+    def auth_refresh(self):
+        auth = self.app.manager.auth
+        if auth is None:
+            raise ApiError(400, "managed-режим выключен (--desktop-auth off)", "desktop_auth_disabled")
+        try:
+            return self._json(200, dict(enabled=True, **auth.force_refresh()))
+        except Exception as e:  # noqa: BLE001
+            raise ApiError(502, "Не удалось обновить токен: {}".format(e), "token_refresh_failed")
 
     # === живые сессии ====================================================
     @route("POST", "/session")
@@ -596,6 +637,30 @@ def main():
                     help="только для --api-backend cli")
     ap.add_argument("--token", default=env("GIGACODE_TOKEN"),
                     help="если задан, API требует заголовок Authorization: Bearer <token>")
+    # --- managed-режим: токен десктопа для gigacode --acp (gigacode 26.11+) ---
+    ap.add_argument("--desktop-auth", default=env("GIGACODE_DESKTOP_AUTH", "auto"),
+                    choices=["auto", "on", "off"],
+                    help="передавать агенту токен десктопа: auto — если найден файл токена, on — всегда, off — нет")
+    ap.add_argument("--creds-file", default=env("GIGACODE_CREDS_FILE", "~/.gigacode-desktop/gigacode_token.json"),
+                    help="файл с JWT-токеном десктопа")
+    ap.add_argument("--config-url", default=env("GIGACODE_CONFIG_URL"),
+                    help="config-эндпоинт бэкенда (по умолчанию https://gigacode.ru/api/v2/config)")
+    ap.add_argument("--config-file", default=env("GIGACODE_CONFIG_FILE"),
+                    help="готовая конфигурация бэкенда (json) вместо запроса к config-эндпоинту")
+    ap.add_argument("--plugin-version", default=env("GIGACODE_PLUGIN_VERSION"),
+                    help="pluginVersion, напр. 26.11.164 (версия десктопа)")
+    ap.add_argument("--self-refresh", default=env("GIGACODE_SELF_REFRESH", "auto"), choices=["off", "auto"],
+                    help="auto (по умолчанию) — serve сам обновляет токен по device_code, десктоп держать "
+                         "не нужно; off — токен обновляет десктоп, serve только читает файл")
+    ap.add_argument("--auth-url", default=env("GIGACODE_AUTH_URL"),
+                    help="эндпоинт обновления токена (по умолчанию .../api/v2/auth/plugin рядом с config-url)")
+    ap.add_argument("--auth-header", action="append", default=[],
+                    help="доп. заголовок для запросов входа, в виде 'Имя: значение' (можно несколько раз)")
+    ap.add_argument("--insecure", action="store_true", default=env("GIGACODE_INSECURE") == "1",
+                    help="не проверять TLS-сертификат бэкенда (для корп. CA)")
+    ap.add_argument("--token-refresh-buffer", type=float,
+                    default=float(env("GIGACODE_TOKEN_REFRESH_BUFFER", "120")),
+                    help="обновлять токен за N секунд до истечения")
     args = ap.parse_args()
 
     if args.host not in ("127.0.0.1", "localhost", "::1") and not args.token:
@@ -608,10 +673,25 @@ def main():
                           approval_mode=args.approval_mode)
     except GigaCodeError as e:
         raise SystemExit(str(e))
+    auth = build_desktop_auth(args, base_command=runner._base)
     manager = SessionManager(runner._base, workdir, approval_mode=args.approval_mode,
                              prompt_deadline=args.timeout, permission_timeout=args.permission_timeout,
                              max_sessions=args.max_sessions, max_pending_prompts=args.max_pending_prompts,
-                             idle_ttl=args.idle_timeout)
+                             idle_ttl=args.idle_timeout, auth=auth)
+    if auth is not None:
+        auth.preload()
+        auth.start_watcher()
+        st = auth.status()
+        print("config бэкенда: {}".format(st.get("configUrl") or DEFAULT_CONFIG_URL), flush=True)
+        if st["tokenPresent"]:
+            left = st["secondsLeft"]
+            print("токен десктопа: есть ({}), истекает через {}; self-refresh: {}".format(
+                st["source"], "{} c".format(left) if left is not None else "срок неизвестен",
+                args.self_refresh), flush=True)
+            if st["models"]:
+                print("модели бэкенда: {}".format(", ".join(str(m) for m in st["models"][:8])), flush=True)
+        else:
+            print("ВНИМАНИЕ: токен десктопа не получен: {}".format(st.get("lastError")), flush=True)
 
     Handler.app = App(runner, manager, args.token, max(1, args.max_parallel), args.api_backend,
                       args.api_permission)

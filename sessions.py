@@ -19,7 +19,16 @@ from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 from acp_client import PROTOCOL_VERSION, AcpConnection, AcpError
 
+try:
+    from gigacode_auth import CredentialsError
+except ImportError:  # auth-модуль опционален
+    class CredentialsError(Exception):
+        pass
+
 PERMISSION_POLICIES = ("ask", "allow", "reject")
+# метод ACP: агент в managed-режиме так просит/принимает учётные данные
+CREDENTIALS_UPDATE = "session/updateCredentials"
+CREDENTIALS_REFRESH_REQUEST = "session/requestCredentialsRefresh"
 
 
 def _ms() -> int:
@@ -145,6 +154,7 @@ class Session:
             }, timeout=m.init_timeout) or {}
             self.agent_info = init.get("agentInfo")
             self.emit("agent_initialized", result=init)
+            self._publish_credentials(reason="startup")  # managed-режим: передать токен до session/new
             res = self._new_session(init)
         except AcpError as e:
             self.error = str(e)
@@ -165,17 +175,52 @@ class Session:
 
     def _new_session(self, init: dict) -> dict:
         params = {"cwd": self.cwd, "mcpServers": []}
+        creds = self._credentials_quiet()
+        if creds:
+            # managed-режим: продублировать токен в _meta запроса (на случай, если агент читает его здесь)
+            params["_meta"] = {"credentials": creds}
         t = self.manager.init_timeout
         try:
             return self.conn.request("session/new", params, timeout=t) or {}
         except AcpError as e:
+            if self.manager.auth:  # в managed-режиме authenticate не применяется — токен уже передан
+                raise
             methods = init.get("authMethods") or []
             if not methods:
                 raise
-            # агент мог потребовать аутентификацию — пробуем метод, который он сам предложил
+            # старые версии CLI: агент предлагает authenticate — пробуем первый метод
             self.emit("log", text="session/new: {} — пробую authenticate({})".format(e, methods[0].get("id")))
             self.conn.request("authenticate", {"methodId": methods[0].get("id")}, timeout=t)
             return self.conn.request("session/new", params, timeout=t) or {}
+
+    # --- учётные данные (managed-режим) -----------------------------------
+    def _credentials_quiet(self) -> Optional[dict]:
+        """Учётные данные или None (и session_died с понятной ошибкой), без исключения наружу."""
+        if not self.manager.auth:
+            return None
+        try:
+            return self.manager.auth.credentials()
+        except CredentialsError as e:
+            self.error = str(e)
+            self.emit("credentials_error", error=str(e))
+            return None
+
+    def _publish_credentials(self, reason: str = "refresh") -> bool:
+        """Отправить агенту уведомление session/updateCredentials. Токен в событие НЕ попадает."""
+        if not self.manager.auth or not self.conn:
+            return False
+        creds = self._credentials_quiet()
+        if not creds:
+            return False
+        try:
+            self.conn.notify(CREDENTIALS_UPDATE, creds)
+        except AcpError as e:
+            self.emit("log", text="не удалось отправить учётные данные: {}".format(e))
+            return False
+        status = self.manager.auth.status()
+        self.emit("credentials_published", reason=reason, source=status.get("source"),
+                  secondsLeft=status.get("secondsLeft"), tokenLength=len(creds["accessToken"]))
+        return True
 
     def _on_stderr(self, text: str):
         self._stderr_tail.append(text)
@@ -405,6 +450,9 @@ class Session:
 
     # --- обработчики ACP --------------------------------------------------
     def _on_notification(self, method: str, params: dict):
+        if method == CREDENTIALS_REFRESH_REQUEST:
+            self._publish_credentials(reason="agent_requested")
+            return
         if method == "session/update":
             update = params.get("update") or {}
             kind = update.get("sessionUpdate")
@@ -421,6 +469,9 @@ class Session:
     def _on_request(self, method: str, params: dict):
         if method == "session/request_permission":
             return self._request_permission(params)
+        if method == CREDENTIALS_REFRESH_REQUEST:  # если агент оформит просьбу как запрос
+            self._publish_credentials(reason="agent_requested")
+            return {}
         # fs/* и terminal/* мы не объявляли — агент не должен их вызывать
         self.emit("log", text="Агент вызвал неподдерживаемый метод {}".format(method))
         raise AcpError("Method not supported by client: {}".format(method), code=-32601)
@@ -489,10 +540,13 @@ class SessionManager:
     def __init__(self, base_command: List[str], default_cwd: str, *, approval_mode: str = "auto-edit",
                  init_timeout: float = 120, prompt_deadline: float = 1800, permission_timeout: float = 1800,
                  max_sessions: int = 16, max_pending_prompts: int = 5, event_ring_size: int = 8000,
-                 idle_ttl: float = 1800, keep_closed: int = 200):
+                 idle_ttl: float = 1800, keep_closed: int = 200, auth=None):
         self.base_command = base_command
         self.default_cwd = default_cwd
         self.approval_mode = approval_mode
+        self.auth = auth  # DesktopAuth | None — источник токена для managed-режима
+        if auth is not None:
+            auth.on_refresh = self.broadcast_credentials
         self.init_timeout = init_timeout
         self.prompt_deadline = prompt_deadline
         self.permission_timeout = permission_timeout
@@ -575,7 +629,15 @@ class SessionManager:
                 if s.state == "idle" and not s._subscribers and now - s.updated > self.idle_ttl * 1000:
                     s.close(reason="idle_timeout")
 
+    def broadcast_credentials(self, _creds: Optional[dict] = None):
+        """Токен обновился — разослать его всем живым сессиям (вызывается из DesktopAuth.on_refresh)."""
+        for s in list(self.sessions.values()):
+            if s.alive:
+                s._publish_credentials(reason="token_refreshed")
+
     def shutdown(self):
+        if self.auth is not None:
+            self.auth.stop()
         for s in list(self.sessions.values()):
             s.close(reason="server_shutdown")
 

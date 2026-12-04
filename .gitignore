@@ -3,3 +3,4 @@ __pycache__/
 workspace/
 .DS_Store
 .claude/
+tools/

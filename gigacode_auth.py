@@ -1,0 +1,441 @@
+"""Учётные данные для `gigacode --acp` в managed-режиме (gigacode 26.11+).
+
+С версии 26.11 запуск `gigacode --acp` не входит в учётку сам: он ждёт, что токен и
+конфигурацию бэкенда ему передаст клиент — так делает десктоп. Этот модуль повторяет
+поведение десктопа для gigacode-serve:
+
+  * читает JWT-токен из файла десктопа (~/.gigacode-desktop/gigacode_token.json);
+  * знает срок жизни токена (из файла или из полей `exp`/`expiryDate`); токен живёт ~10 минут;
+  * получает конфигурацию бэкенда (chat.url, модели, features) с config-эндпоинта;
+  * раздаёт сессиям {accessToken, config, pluginVersion} и обновляет их, когда токен меняется;
+  * умеет САМ обновлять токен (self-refresh): POST на /auth/plugin с тем же `device_code`,
+    который зашит в текущем JWT. После одного согласия в браузере бэкенд отдаёт свежий
+    токен по тому же device_code без повторного входа. Это убирает необходимость держать
+    десктоп включённым. Режим включается флагом и является «лучшей попыткой»: если бэкенд
+    всё же требует согласие в браузере, модуль откатывается на чтение файла десктопа.
+
+Токен и device_code — секреты. Модуль НИКОГДА не кладёт их в события/логи: наружу идут
+только длины, срок действия и признак наличия.
+"""
+from __future__ import annotations
+
+import base64
+import glob
+import json
+import os
+import shutil
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Callable, List, Optional
+
+DEFAULT_CREDS_FILE = "~/.gigacode-desktop/gigacode_token.json"
+DEFAULT_CONFIG_URL = "https://gigacode.ru/api/v2/config"
+
+
+def discover_config_url(base_command: Optional[List[str]]) -> Optional[str]:
+    """Находит config-эндпоинт из `configUrl.txt` рядом с бинарём gigacode.
+
+    У корпоративной сборки там лежит корпоративный URL (напр. gigacode.sberbank.ru),
+    так что `--config-url` передавать не нужно. Возвращает URL или None.
+    """
+    if not base_command:
+        return None
+    exe = shutil.which(base_command[0]) or base_command[0]
+    cands = []
+    # шим ~/.local/bin/gigacode -> ~/.local/opt/gigacode-cli/<ver>/bin/configUrl.txt
+    try:
+        with open(exe, encoding="utf-8", errors="replace") as f:
+            head = f.read(4000)
+        if "GIGACODE_CLI_ROOT=" in head:
+            root = head.split("GIGACODE_CLI_ROOT='")[1].split("'")[0]
+            ver = open(os.path.join(root, "current-version.txt")).read().strip()
+            cands.append(os.path.join(root, ver, "bin", "configUrl.txt"))
+    except (OSError, IndexError):
+        pass
+    try:
+        real = os.path.realpath(exe)
+    except OSError:
+        real = exe
+    d = os.path.dirname(real)
+    for _ in range(4):
+        cands += [os.path.join(d, "configUrl.txt"), os.path.join(d, "bin", "configUrl.txt")]
+        d = os.path.dirname(d)
+    cands += glob.glob(os.path.expanduser("~/.local/opt/gigacode-cli/*/bin/configUrl.txt"))
+    for c in dict.fromkeys(cands):
+        try:
+            url = open(c, encoding="utf-8").read().strip()
+        except OSError:
+            continue
+        if url.startswith("https://"):
+            return url
+    return None
+# запас перед истечением: обновляем токен за это число секунд до `expiresAt`
+DEFAULT_REFRESH_BUFFER = 120
+DEFAULT_POLL = 60
+
+
+class CredentialsError(Exception):
+    """Нет пригодного токена — осмысленный текст для показа пользователю."""
+
+
+def _b64url_json(segment: str) -> Optional[dict]:
+    try:
+        pad = "=" * (-len(segment) % 4)
+        return json.loads(base64.urlsafe_b64decode(segment + pad).decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def decode_jwt_payload(token: str) -> dict:
+    """Полезная нагрузка JWT без проверки подписи (нам нужны только claims: exp, device_code…)."""
+    parts = token.split(".")
+    if len(parts) >= 2:
+        return _b64url_json(parts[1]) or {}
+    return {}
+
+
+def _as_unix_seconds(value) -> Optional[float]:
+    """Приводит exp/expiryDate (секунды или миллисекунды) к unix-секундам."""
+    if not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return value / 1000.0 if value > 1e11 else float(value)
+
+
+class DesktopAuth:
+    """Источник учётных данных, общий для всех сессий. Потокобезопасен."""
+
+    def __init__(self, *, creds_file: str = DEFAULT_CREDS_FILE, config_url: Optional[str] = None,
+                 config_file: Optional[str] = None, plugin_version: Optional[str] = None,
+                 self_refresh: str = "off", auth_url: Optional[str] = None,
+                 auth_headers: Optional[dict] = None, insecure: bool = False,
+                 refresh_buffer: float = DEFAULT_REFRESH_BUFFER, poll: float = DEFAULT_POLL,
+                 on_refresh: Optional[Callable[[dict], None]] = None,
+                 base_command: Optional[List[str]] = None,
+                 log: Optional[Callable[[str], None]] = None):
+        self.creds_file = os.path.expanduser(creds_file)
+        # config-url: явный → автоопределение из configUrl.txt рядом с бинарём → публичный по умолчанию
+        self.config_url = config_url or discover_config_url(base_command)
+        self.config_file = os.path.expanduser(config_file) if config_file else None
+        self.plugin_version = plugin_version
+        self.self_refresh = self_refresh  # off | auto
+        self.auth_url = auth_url
+        self.auth_headers = auth_headers or {}
+        self.insecure = insecure
+        self.refresh_buffer = refresh_buffer
+        self.poll = poll
+        self.on_refresh = on_refresh
+        self._log = log or (lambda _t: None)
+
+        self._lock = threading.RLock()
+        self._token: Optional[str] = None
+        self._expires_at: Optional[float] = None  # unix-секунды
+        self._device_code: Optional[str] = None
+        self._payload: dict = {}
+        self._config: Optional[dict] = None
+        self._config_url_resolved: Optional[str] = None
+        self._file_mtime: Optional[float] = None
+        self._source: str = "none"       # file | self_refresh | none
+        self._last_error: Optional[str] = None
+        self._last_refresh_ms: Optional[int] = None
+        self._stop = threading.Event()
+        self._watcher: Optional[threading.Thread] = None
+
+    # --- публичное --------------------------------------------------------
+    def start_watcher(self):
+        if self._watcher is None:
+            self._watcher = threading.Thread(target=self._watch_loop, name="gc-auth-watch", daemon=True)
+            self._watcher.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def credentials(self) -> dict:
+        """{accessToken, config, pluginVersion}. Обновляет при необходимости. Бросает CredentialsError."""
+        with self._lock:
+            if not self._token or self._needs_refresh():
+                self._ensure_fresh()
+            if not self._token:
+                raise CredentialsError(self._last_error or "Токен недоступен")
+            if self._config is None:
+                self._config = self._load_config()
+            creds = {"accessToken": self._token, "config": self._config}
+            pv = self.plugin_version or self._payload.get("plugin_version")
+            if pv:
+                creds["pluginVersion"] = pv
+            return creds
+
+    def status(self) -> dict:
+        """Безопасная для показа сводка: без самого токена и device_code."""
+        with self._lock:
+            now = time.time()
+            left = int(self._expires_at - now) if self._expires_at else None
+            return {
+                "tokenPresent": bool(self._token),
+                "source": self._source,
+                "expiresAt": int(self._expires_at * 1000) if self._expires_at else None,
+                "secondsLeft": left,
+                "expired": left is not None and left <= 0,
+                "expiringSoon": left is not None and 0 < left <= self.refresh_buffer,
+                "selfRefresh": self.self_refresh,
+                "deviceCodePresent": bool(self._device_code),
+                "configLoaded": self._config is not None,
+                "configUrl": self._config_url_resolved or self.config_url,
+                "models": self._config_models(),
+                "login": self._payload.get("login"),
+                "scope": self._payload.get("scope"),
+                "credsFile": self.creds_file,
+                "lastRefreshAt": self._last_refresh_ms,
+                "lastError": self._last_error,
+            }
+
+    def force_refresh(self) -> dict:
+        with self._lock:
+            self._expires_at = 0  # заставить обновиться
+            self._ensure_fresh()
+            return self.status()
+
+    def preload(self):
+        """Подтянуть токен и конфигурацию на старте, чтобы ошибки всплыли сразу, а не на первой сессии."""
+        with self._lock:
+            try:
+                self._ensure_fresh()
+                if self._token and self._config is None:
+                    self._config = self._load_config()
+            except CredentialsError as e:
+                self._last_error = str(e)
+
+    # --- внутреннее: срок и обновление ------------------------------------
+    def _needs_refresh(self) -> bool:
+        if self._expires_at is None:
+            return False  # срок неизвестен — считаем токен годным, обновимся по 401/требованию агента
+        return time.time() >= self._expires_at - self.refresh_buffer
+
+    def _ensure_fresh(self):
+        """Привести токен в годное состояние: файл → self-refresh → понятная ошибка. Под _lock."""
+        prev = self._token
+        # 1. Файл десктопа (desktop мог только что обновить токен)
+        if self._load_from_file() and not self._needs_refresh():
+            self._after_change(prev, "file")
+            return
+        # 2. Сам обновляем по device_code
+        if self.self_refresh == "auto" and self._device_code:
+            try:
+                self._do_self_refresh()
+                self._after_change(prev, "self_refresh")
+                return
+            except CredentialsError as e:
+                self._last_error = str(e)
+                self._log("self-refresh не удался: {}".format(e))
+        # 3. Есть хоть какой-то токен из файла — отдаём его (пусть протухающий), иначе ошибка
+        if self._token:
+            if self._needs_refresh():
+                self._log("отдаю токен, срок которого на исходе: обновить не удалось")
+            self._after_change(prev, self._source if self._source != "none" else "file")
+            return
+        raise CredentialsError(self._last_error or self._no_token_hint())
+
+    def _after_change(self, prev_token: Optional[str], source: str):
+        self._source = source
+        if self._token and self._config is None:
+            try:
+                self._config = self._load_config()
+            except CredentialsError as e:
+                self._last_error = str(e)
+        if self._token and self._token != prev_token:
+            self._last_refresh_ms = int(time.time() * 1000)
+            self._last_error = None
+            if self.on_refresh:
+                try:
+                    self.on_refresh(self._current_creds_unlocked())
+                except Exception as e:  # noqa: BLE001
+                    self._log("on_refresh callback error: {!r}".format(e))
+
+    def _current_creds_unlocked(self) -> dict:
+        creds = {"accessToken": self._token, "config": self._config}
+        pv = self.plugin_version or self._payload.get("plugin_version")
+        if pv:
+            creds["pluginVersion"] = pv
+        return creds
+
+    def _no_token_hint(self) -> str:
+        if not os.path.exists(self.creds_file):
+            return ("Файл токена не найден: {}. Откройте десктоп GigaCode и войдите — "
+                    "он создаст токен.".format(self.creds_file))
+        return ("В {} нет пригодного токена. Откройте десктоп GigaCode, чтобы он обновил "
+                "токен.".format(self.creds_file))
+
+    # --- внутреннее: файл -------------------------------------------------
+    def _load_from_file(self) -> bool:
+        """Читает токен из файла десктопа. True — токен загружен (возможно, протухший)."""
+        try:
+            st = os.stat(self.creds_file)
+        except OSError:
+            return False
+        if self._file_mtime == st.st_mtime and self._token:
+            return True  # файл не менялся — не перечитываем
+        try:
+            with open(self.creds_file, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            self._last_error = "Не прочитать {}: {}".format(self.creds_file, e)
+            return False
+        token = self._pick_token(data)
+        if not token:
+            self._last_error = "В {} не найден токен".format(self.creds_file)
+            return False
+        self._file_mtime = st.st_mtime
+        self._set_token(token, file_expiry=self._pick_expiry(data))
+        return True
+
+    @staticmethod
+    def _pick_token(data) -> Optional[str]:
+        if isinstance(data, dict):
+            for path in ("token", "accessToken", "access_token", "auth.accessToken",
+                         "auth.access_token", "auth.token", "credentials.accessToken"):
+                cur = data
+                for part in path.split("."):
+                    cur = cur.get(part) if isinstance(cur, dict) else None
+                if isinstance(cur, str) and len(cur) > 16:
+                    return cur
+        return None
+
+    @staticmethod
+    def _pick_expiry(data):
+        if isinstance(data, dict):
+            for k in ("expiryDate", "expiresAt", "expires_at", "expiry"):
+                v = _as_unix_seconds(data.get(k))
+                if v:
+                    return v
+        return None
+
+    def _set_token(self, token: str, *, file_expiry=None, expires_in=None):
+        self._token = token
+        self._payload = decode_jwt_payload(token)
+        dc = self._payload.get("device_code")
+        if isinstance(dc, str) and dc:
+            self._device_code = dc
+        exp = file_expiry
+        if exp is None and expires_in:
+            exp = time.time() + float(expires_in)
+        if exp is None:
+            exp = _as_unix_seconds(self._payload.get("exp"))
+        self._expires_at = exp
+
+    # --- внутреннее: конфигурация бэкенда ---------------------------------
+    def _load_config(self) -> dict:
+        if self.config_file:
+            try:
+                with open(self.config_file, encoding="utf-8") as f:
+                    return json.load(f)
+            except (OSError, ValueError) as e:
+                raise CredentialsError("Не прочитать config {}: {}".format(self.config_file, e))
+        url = self.config_url or self._config_url_resolved or DEFAULT_CONFIG_URL
+        cfg = self._fetch_config(url)
+        self._config_url_resolved = url
+        return cfg
+
+    def _fetch_config(self, url: str) -> dict:
+        req = urllib.request.Request(url, headers={
+            "Authorization": "Bearer " + (self._token or ""), "Accept": "application/json",
+            "User-Agent": "gigacode-serve"})
+        try:
+            with urllib.request.urlopen(req, timeout=30, context=self._ssl_ctx()) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            raise CredentialsError("config {}: HTTP {}".format(url, e.code))
+        except Exception as e:  # noqa: BLE001
+            raise CredentialsError("config {}: {}".format(url, e))
+        if isinstance(data, dict) and ("chat" in data or "infra" in data):
+            return data
+        if isinstance(data, dict):
+            for k in ("config", "data", "result"):
+                inner = data.get(k)
+                if isinstance(inner, dict) and ("chat" in inner or "infra" in inner):
+                    return inner
+        raise CredentialsError("config {}: ответ не похож на конфигурацию (нет chat/infra)".format(url))
+
+    def _config_models(self):
+        if not isinstance(self._config, dict):
+            return None
+        chat = self._config.get("chat") or {}
+        return [m.get("model") for m in chat.get("models", []) if isinstance(m, dict)] or None
+
+    # --- внутреннее: self-refresh -----------------------------------------
+    def _auth_endpoint(self) -> str:
+        if self.auth_url:
+            return self.auth_url
+        base = self.config_url or self._config_url_resolved or DEFAULT_CONFIG_URL
+        for suffix in ("/api/v2/config", "/config"):
+            if base.endswith(suffix):
+                return base[: -len(suffix)] + "/api/v2/auth/plugin"
+        return base.rstrip("/") + "/auth/plugin"
+
+    def _do_self_refresh(self):
+        """POST device_code на /auth/plugin → свежий JWT. Бросает CredentialsError при неудаче."""
+        if not self._device_code:
+            raise CredentialsError("нет device_code для обновления")
+        p = self._payload
+        body = json.dumps({
+            "device_code": self._device_code,
+            "env_name": p.get("env_name", "linux"),
+            "env_version": p.get("env_version", ""),
+            "plugin_name": p.get("plugin_name", "gigacode-desktop"),
+            "plugin_version": self.plugin_version or p.get("plugin_version", ""),
+            "login": p.get("login", "unknown-user"),
+            "locale": "ru",
+        }).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "User-Agent": "gigacode-serve"}
+        headers.update(self.auth_headers)
+        url = self._auth_endpoint()
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30, context=self._ssl_ctx()) as r:
+                payload = json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise CredentialsError("бэкенд требует вход в браузере (401) — откройте десктоп GigaCode")
+            raise CredentialsError("auth/plugin: HTTP {}".format(e.code))
+        except Exception as e:  # noqa: BLE001
+            raise CredentialsError("auth/plugin: {}".format(e))
+        token = payload.get("access_token") if isinstance(payload, dict) else None
+        if not isinstance(token, str) or not token:
+            raise CredentialsError("auth/plugin: в ответе нет access_token")
+        self._set_token(token, expires_in=payload.get("expires_in"))
+        self._config = None  # перечитаем конфигурацию под новый токен
+        self._log("self-refresh: получен новый токен (живёт ~{}с)".format(payload.get("expires_in")))
+
+    def _ssl_ctx(self):
+        if self.insecure:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            return ctx
+        return None
+
+    # --- фоновый наблюдатель ----------------------------------------------
+    def _watch_loop(self):
+        # просыпаемся не реже буфера, иначе можем не успеть обновить токен до истечения
+        interval = max(2.0, min(self.poll, self.refresh_buffer))
+        while not self._stop.wait(interval):
+            try:
+                with self._lock:
+                    has = bool(self._token)
+                    due = self._needs_refresh()
+                    file_changed = self._file_changed()
+                    if not has or due or file_changed:
+                        self._ensure_fresh()
+            except CredentialsError as e:
+                with self._lock:
+                    self._last_error = str(e)
+            except Exception as e:  # noqa: BLE001
+                self._log("watcher error: {!r}".format(e))
+
+    def _file_changed(self) -> bool:
+        try:
+            return os.stat(self.creds_file).st_mtime != self._file_mtime
+        except OSError:
+            return False
