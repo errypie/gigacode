@@ -38,13 +38,15 @@ import select
 import socket
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import parse_qs, urlsplit
 
 import gigacode_settings as settings_mod
-from gigacode_auth import DEFAULT_CONFIG_URL, DesktopAuth
+from gigacode_auth import DEFAULT_CONFIG_URL, CredentialsError, DesktopAuth
 from gigacode_runner import GigaCode, GigaCodeError, build_prompt
 from gigacode_settings import DEFAULT_SETTINGS_FILE, SPEC, SettingsError
 from sessions import PERMISSION_POLICIES, ApiError, SessionManager, run_once
@@ -250,7 +252,7 @@ class Handler(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         self.query = {k: v[-1] for k, v in parse_qs(parts.query).items()}
         path = parts.path.rstrip("/") or "/"
-        openai_style = path.startswith("/v1/")
+        openai_style = path.startswith("/v1/") or path.startswith("/proxy/v1/")
         for m, rx, fn in ROUTES:
             match = rx.match(path)
             if m == method and match:
@@ -676,6 +678,84 @@ class Handler(BaseHTTPRequestHandler):
         except ApiError as e:
             self._sse({"error": {"message": str(e), "type": "gigacode_error", "code": e.code, **e.extra}})
         self._sse("[DONE]")
+
+    # === прямой OpenAI-прокси к бэкенду GigaCode (для qwen-code и т.п.) ===
+    # Отличие от /v1: тут НЕ агент. Запрос как есть пробрасывается на chat.url
+    # бэкенда со свежим токеном (его держит DesktopAuth). Клиент (qwen-code)
+    # получает чистую модель: OPENAI_BASE_URL=http://host:port/proxy/v1, ключ любой.
+    def _proxy_auth(self) -> DesktopAuth:
+        auth = self.app.manager.auth
+        if auth is None:
+            raise ApiError(503, "Прокси недоступен: managed-режим выключен (нет токена). "
+                                "Задай device_code/creds-file.", "proxy_unavailable")
+        return auth
+
+    @route("GET", "/proxy/v1/models")
+    def proxy_models(self):
+        auth = self._proxy_auth()
+        models = auth.status().get("models") or []
+        self._json(200, {"object": "list", "data": [
+            {"id": m, "object": "model", "created": 0, "owned_by": "gigacode"} for m in models]})
+
+    @route("POST", "/proxy/v1/chat/completions")
+    def proxy_chat(self):
+        auth = self._proxy_auth()
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if len(raw) > MAX_BODY:
+            raise ApiError(413, "Слишком большой запрос", "payload_too_large")
+        try:
+            token = auth.credentials()["accessToken"]
+        except CredentialsError as e:
+            st = auth.status()
+            extra = {"loginUrl": st["loginUrl"]} if st.get("needsLogin") and st.get("loginUrl") else {}
+            raise ApiError(502, "Нет токена для бэкенда: {}".format(e), "token_unavailable", **extra)
+        wants_stream = False
+        try:
+            wants_stream = bool(json.loads(raw or b"{}").get("stream"))
+        except ValueError:
+            pass
+        url = auth.chat_url()
+        req = urllib.request.Request(url, data=raw, method="POST", headers={
+            "Authorization": "Bearer " + token, "Content-Type": "application/json",
+            "Accept": "text/event-stream" if wants_stream else "application/json",
+            "User-Agent": "gigacode-serve-proxy"})
+        try:
+            upstream = urllib.request.urlopen(req, timeout=self.app.runner.timeout if hasattr(self.app.runner, "timeout") else 300,
+                                              context=auth.ssl_context())
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:2000]
+            self._raw(e.code, body, "application/json")
+            return
+        except Exception as e:  # noqa: BLE001
+            raise ApiError(502, "Бэкенд недоступен: {}".format(e), "backend_unreachable")
+        ctype = upstream.headers.get("Content-Type", "application/json")
+        if wants_stream or "event-stream" in ctype:
+            self._start_sse()
+            try:
+                while True:
+                    buf = upstream.read(1024)
+                    if not buf:
+                        break
+                    self.wfile.write(buf)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                self.log_message("прокси: клиент отключился")
+            finally:
+                upstream.close()
+            return
+        data = upstream.read()
+        upstream.close()
+        self._raw(200, data, ctype)
+
+    def _raw(self, status: int, body, ctype: str):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", ctype if "charset" in ctype else ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
 
 
 def build_argparser() -> argparse.ArgumentParser:

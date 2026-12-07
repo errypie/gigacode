@@ -190,6 +190,26 @@ r = client.chat.completions.create(model="gigacode", messages=[{"role": "user", 
 print(r.choices[0].message.content)
 ```
 
+### Прямой OpenAI-прокси к модели (для qwen-code и др.)
+
+`POST /proxy/v1/chat/completions` (+ `GET /proxy/v1/models`) — **не агент**, а прямой проброс
+на чат-эндпоинт бэкенда GigaCode со **свежим токеном** (его держит сервер по `device_code`).
+Клиент получает чистую модель и про токены не знает — удобно для qwen-code и любого
+OpenAI-клиента, который берёт статический ключ один раз (токен GigaCode живёт 10 минут,
+а прокси подставляет свежий на каждый запрос). Нужен включённый managed-режим (есть `device_code`).
+
+```bash
+# qwen-code (и любой OpenAI-клиент):
+export OPENAI_BASE_URL=http://127.0.0.1:8765/proxy/v1
+export OPENAI_API_KEY=local        # любой; прокси подставит настоящий токен сам
+export OPENAI_MODEL=Qwen4-35B-262k # имя из GET /proxy/v1/models
+qwen
+```
+
+Отличие от `/v1`: `/v1` идёт через агента `gigacode --acp` (инструменты, правка файлов, видно в UI),
+а `/proxy/v1` — напрямую в модель (быстрее, без инструментов; «руки» обеспечивает сам клиент).
+Если сервер запущен с `--token`, передайте его же в `OPENAI_API_KEY`.
+
 Из Python без зависимостей — [client.py](client.py):
 
 ```python

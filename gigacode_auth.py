@@ -228,6 +228,19 @@ class DesktopAuth:
         return "{}/connect?code={}&ide={}".format(base, self._device_code,
                                                   urllib.parse.quote(ide, safe=""))
 
+    def chat_url(self) -> str:
+        """URL чат-эндпоинта из конфигурации (для прямого прокси). Под _lock не нужен — читаем снимок."""
+        with self._lock:
+            cfg = self._config or {}
+            url = (cfg.get("chat") or {}).get("url")
+            if isinstance(url, str) and url.startswith("https://"):
+                return url
+            return self._api_base() + "/api/v2/chat/completions"
+
+    def ssl_context(self):
+        """SSL-контекст (учитывает insecure) — для прямых запросов из прокси."""
+        return self._ssl_ctx()
+
     def force_refresh(self) -> dict:
         with self._lock:
             self._expires_at = 0  # заставить обновиться
