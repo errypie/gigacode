@@ -112,7 +112,7 @@ class App:
         self.max_parallel = max_parallel
         self.active = 0
         self.lock = threading.Lock()
-        self.settings_lock = threading.Lock()
+        self.started = int(time.time() * 1000)
 
 
 ROUTES = []
@@ -166,29 +166,11 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._json(status, {"error": message, **extra})
 
-    def _read_body(self) -> bytes:
-        lengths = self.headers.get_all("Content-Length", [])
-        if self.headers.get("Transfer-Encoding") is not None or (
-            lengths and (len(lengths) != 1 or re.fullmatch(r"[0-9]+", lengths[0]) is None)
-        ):
-            self.close_connection = True
-            raise ApiError(400, "Недопустимый формат тела запроса", "invalid_body")
-        length_text = lengths[0].lstrip("0") if lengths else ""
-        if len(length_text) > len(str(MAX_BODY)) or int(length_text or "0") > MAX_BODY:
-            self.close_connection = True
-            raise ApiError(413, "Слишком большой запрос", "payload_too_large")
-        length = int(length_text or "0")
-        raw = self.rfile.read(length)
-        if len(raw) != length:
-            self.close_connection = True
-            raise ApiError(400, "Неполное тело запроса", "invalid_body")
-        return raw
-
     def _read_json(self) -> dict:
-        return self._decode_json(self._read_body())
-
-    @staticmethod
-    def _decode_json(raw: bytes) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            raise ApiError(413, "Слишком большой запрос", "payload_too_large")
+        raw = self.rfile.read(length) if length else b""
         if not raw.strip():
             return {}
         try:
@@ -309,8 +291,6 @@ class Handler(BaseHTTPRequestHandler):
     def health(self):
         if "deep" not in self.query:
             return self._json(200, {"status": "ok"})
-        if not self._authorized():
-            raise ApiError(401, "Unauthorized", "unauthorized")
         m = self.app.manager
         return self._json(200, dict(status="ok", workspaceCount=1, cliCallsActive=self.app.active,
                                     workdir=m.default_cwd, command=m.base_command,
@@ -371,27 +351,24 @@ class Handler(BaseHTTPRequestHandler):
         incoming = body.get("settings") if isinstance(body.get("settings"), dict) else body
         if not isinstance(incoming, dict) or not incoming:
             raise ApiError(400, "Ожидался объект настроек", "invalid_settings")
-        with app.settings_lock:
-            try:
-                file_data = settings_mod.load_file(app.settings_file)
-            except SettingsError as e:
-                raise ApiError(500, str(e), "settings_read_failed")
-            for k, v in incoming.items():
-                setting = settings_mod.BY_KEY.get(k)
-                if not setting:
-                    raise ApiError(400, "Неизвестный параметр: {}".format(k), "unknown_setting")
-                if not setting.editable:
-                    raise ApiError(400, "Параметр {} нельзя менять из интерфейса".format(k), "setting_not_editable")
-                if v is None or v == "":
-                    file_data.pop(k, None)
-                else:
-                    file_data[k] = v
-            try:
-                saved = settings_mod.save_file(app.settings_file, file_data)
-            except SettingsError as e:
-                raise ApiError(400, str(e), "invalid_settings")
-            except OSError:
-                raise ApiError(500, "Не удалось записать файл настроек", "settings_write_failed")
+        try:
+            file_data = settings_mod.load_file(app.settings_file)
+        except SettingsError:
+            file_data = {}
+        for k, v in incoming.items():
+            s = settings_mod.BY_KEY.get(k)
+            if not s:
+                raise ApiError(400, "Неизвестный параметр: {}".format(k), "unknown_setting")
+            if not s.editable:
+                raise ApiError(400, "Параметр {} нельзя менять из интерфейса".format(k), "setting_not_editable")
+            if v is None or v == "":
+                file_data.pop(k, None)   # пустое значение — убрать из файла (вернуться к умолчанию/env)
+            else:
+                file_data[k] = v
+        try:
+            saved = settings_mod.save_file(app.settings_file, file_data)
+        except SettingsError as e:
+            raise ApiError(400, str(e), "invalid_settings")
         self._json(200, {"saved": True, "settingsFile": os.path.expanduser(app.settings_file),
                          "keys": sorted(saved), "restartRequired": True})
 
@@ -415,6 +392,8 @@ class Handler(BaseHTTPRequestHandler):
         s, attached = self.app.manager.create(
             body.get("cwd"), scope=body.get("sessionScope", "single"), title=body.get("displayName", ""),
             permission_policy=body.get("permissionPolicy", "ask"), include_dirs=include_dirs)
+        if self._client_id():
+            s.client_seen[self._client_id()] = int(time.time() * 1000)
         self._json(200, {"sessionId": s.id, "workspaceCwd": s.cwd, "attached": attached,
                          "clientId": self._client_id(), "createdAt": s.created, "modes": s.modes,
                          "models": s.models, "agentInfo": s.agent_info})
@@ -495,6 +474,8 @@ class Handler(BaseHTTPRequestHandler):
     def heartbeat(self, sid):
         s = self.app.manager.get(sid)
         now = int(time.time() * 1000)
+        if self._client_id():
+            s.client_seen[self._client_id()] = now
         self._json(200, {"sessionId": s.id, "clientId": self._client_id(), "lastSeenAt": now})
 
     @route("GET", "/session/{sid}/transcript")
@@ -718,15 +699,21 @@ class Handler(BaseHTTPRequestHandler):
 
     @route("POST", "/proxy/v1/chat/completions")
     def proxy_chat(self):
-        raw = self._read_body()
-        wants_stream = bool(self._decode_json(raw).get("stream"))
         auth = self._proxy_auth()
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if len(raw) > MAX_BODY:
+            raise ApiError(413, "Слишком большой запрос", "payload_too_large")
         try:
             token = auth.credentials()["accessToken"]
         except CredentialsError as e:
             st = auth.status()
             extra = {"loginUrl": st["loginUrl"]} if st.get("needsLogin") and st.get("loginUrl") else {}
             raise ApiError(502, "Нет токена для бэкенда: {}".format(e), "token_unavailable", **extra)
+        wants_stream = False
+        try:
+            wants_stream = bool(json.loads(raw or b"{}").get("stream"))
+        except ValueError:
+            pass
         url = auth.chat_url()
         req = urllib.request.Request(url, data=raw, method="POST", headers={
             "Authorization": "Bearer " + token, "Content-Type": "application/json",

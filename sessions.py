@@ -71,6 +71,7 @@ class Session:
         self.models: Optional[dict] = None
         self.agent_info: Optional[dict] = None
         self.usage: Optional[dict] = None
+        self.client_seen: Dict[str, int] = {}
 
         self._ring: Deque[dict] = collections.deque(maxlen=manager.event_ring_size)
         self._seq = 0
@@ -93,8 +94,9 @@ class Session:
                 env["originatorClientId"] = originator
             self._ring.append(env)
             self.updated = env["_meta"]["serverTimestamp"]
-            for q in self._subscribers:
-                q.put_nowait(env)
+            subs = list(self._subscribers)
+        for q in subs:
+            q.put(env)
         return env
 
     @property
@@ -260,29 +262,23 @@ class Session:
     # --- запросы ----------------------------------------------------------
     def submit_prompt(self, blocks: List[dict], source: str = "api",
                       client_id: Optional[str] = None) -> dict:
-        if not blocks or any(
-            not isinstance(block, dict)
-            or not isinstance(block.get("type"), str)
-            or not block["type"]
-            or (block["type"] == "text" and not isinstance(block.get("text"), str))
-            for block in blocks
-        ):
-            raise ApiError(400, "prompt: ожидаются блоки с типом и строковым text для типа text", "invalid_prompt")
-        text = "\n".join(b["text"] for b in blocks if b["type"] == "text").strip()
+        if not self.alive:
+            raise ApiError(409, "Сессия недоступна (состояние: {})".format(self.state), "session_not_live")
+        text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+        if not blocks or not any(b.get("type") for b in blocks):
+            raise ApiError(400, "prompt: нужен непустой массив блоков [{type, text}]", "invalid_prompt")
         with self._lock:
-            if not self.alive:
-                raise ApiError(409, "Сессия недоступна (состояние: {})".format(self.state), "session_not_live")
             if len(self._prompts) >= self.manager.max_pending_prompts:
                 raise ApiError(503, "Очередь запросов сессии заполнена", "prompt_queue_full")
             p = {"promptId": str(uuid.uuid4()), "text": text, "content": blocks, "queuedAt": _ms(),
                  "state": "queued", "source": source, "originatorClientId": client_id}
             self._prompts.append(p)
-            if not self.display_name and text:
-                self.display_name = text.splitlines()[0][:80]
-            added = self.emit("pending_prompt_added", originator=client_id, promptId=p["promptId"], text=text,
-                              source=source, position=len(self._prompts))
             self._wake.notify_all()
-            return {"promptId": p["promptId"], "lastEventId": added["id"]}
+        if not self.display_name and text:
+            self.display_name = text.splitlines()[0][:80]
+        self.emit("pending_prompt_added", originator=client_id, promptId=p["promptId"], text=text,
+                  source=source, position=len(self._prompts))
+        return {"promptId": p["promptId"], "lastEventId": self.last_event_id}
 
     def pending_prompts(self) -> List[dict]:
         with self._lock:
@@ -561,14 +557,13 @@ class SessionManager:
         self.keep_closed = keep_closed
         self.sessions: Dict[str, Session] = {}
         self._lock = threading.Lock()
+        self._creating: Dict[str, threading.Event] = {}
         threading.Thread(target=self._reaper, daemon=True).start()
 
     def create(self, cwd: Optional[str] = None, *, scope: str = "single", title: str = "",
                kind: str = "interactive", permission_policy: str = "ask",
                include_dirs: Optional[List[str]] = None) -> Tuple[Session, bool]:
         """Возвращает (сессия, attached). scope=single — подключиться к живой сессии в том же каталоге."""
-        if cwd is not None and not isinstance(cwd, str):
-            raise ApiError(400, "cwd: ожидается строка с путём", "invalid_cwd")
         cwd = os.path.abspath(os.path.expanduser(cwd or self.default_cwd))
         if not os.path.isdir(cwd):
             raise ApiError(400, "Каталог не существует: {}".format(cwd), "invalid_cwd")
