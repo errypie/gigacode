@@ -88,6 +88,17 @@ header select { padding: 5px 8px; border-radius: 10px; border: 0; background: va
 #diagAuth dt { color: var(--muted); } #diagAuth dd { margin: 0; word-break: break-all; }
 #diagAuth .err { color: #ef4444; white-space: pre-wrap; word-break: break-word; }
 #diagAuth .row { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+#diagSettings { flex: 1; overflow: auto; padding: 12px; font-size: 13px; }
+#diagSettings .note { color: var(--muted); margin: 0 0 10px; }
+#diagSettings .srow { display: grid; grid-template-columns: max-content 1fr max-content; gap: 6px 10px; align-items: center; margin-bottom: 6px; }
+#diagSettings label { color: var(--fg); word-break: break-word; }
+#diagSettings label small { color: var(--muted); display: block; font-size: 11px; }
+#diagSettings input, #diagSettings select { background: var(--bg); color: var(--fg); border: 1px solid var(--muted); border-radius: 4px; padding: 4px 6px; font: inherit; width: 100%; box-sizing: border-box; }
+#diagSettings .src { font-size: 11px; color: var(--muted); white-space: nowrap; }
+#diagSettings .src.file { color: var(--info); } #diagSettings .src.cli, #diagSettings .src.env { color: var(--warn); }
+#diagSettings .secret { color: var(--muted); font-style: italic; }
+#diagSettings .bar { position: sticky; bottom: 0; background: var(--panel); padding: 10px 0 2px; display: flex; gap: 8px; align-items: center; }
+#diagSettings .ok { color: #22c55e; } #diagSettings .err { color: #ef4444; }
 
 .msg { margin: 0 0 12px; display: flex; flex-direction: column; align-items: flex-start; }
 .msg.user { align-items: flex-end; }
@@ -192,11 +203,13 @@ textarea { flex: 1; border: 0; outline: 0; resize: none; background: transparent
         <button data-tab="stderr" class="on">stderr агента</button>
         <button data-tab="events">все события</button>
         <button data-tab="auth">токен / API</button>
+        <button data-tab="settings">настройки</button>
         <span style="flex:1"></span>
         <button id="diagClose">✕</button>
       </div>
       <pre id="diagText"></pre>
       <div id="diagAuth" hidden></div>
+      <div id="diagSettings" hidden></div>
     </div>
   </div>
   <footer>
@@ -615,9 +628,10 @@ function updateDiag() {
   const n = view ? view.stderr.length : 0;
   $("diagBtn").textContent = "Диагностика" + (n ? " (" + n + ")" : "");
   if (!$("diag").classList.contains("open")) return;
-  const pre = $("diagText"), auth = $("diagAuth");
-  if (diagTab === "auth") { pre.hidden = true; auth.hidden = false; return refreshAuth(); }
-  pre.hidden = false; auth.hidden = true;
+  const pre = $("diagText"), auth = $("diagAuth"), sett = $("diagSettings");
+  if (diagTab === "auth") { pre.hidden = true; auth.hidden = false; sett.hidden = true; return refreshAuth(); }
+  if (diagTab === "settings") { pre.hidden = true; auth.hidden = true; sett.hidden = false; return renderSettings(); }
+  pre.hidden = false; auth.hidden = true; sett.hidden = true;
   if (!view) { pre.textContent = "(выберите сессию)"; return; }
   const stick = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
   pre.textContent = diagTab === "stderr"
@@ -685,6 +699,80 @@ async function refreshAuth(force) {
     authBusy = false;
   }
 }
+// ---------- вкладка «настройки» ----------
+let settingsBusy = false;
+const SRC_RU = { cli: "флаг", env: "env", file: "файл", default: "умолчание" };
+async function renderSettings() {
+  const box = $("diagSettings");
+  if (settingsBusy) return;
+  settingsBusy = true;
+  try {
+    const d = await api("GET", "/settings");
+    let html = '<p class="note">Источник значения: флаг и env сильнее файла и переопределить их отсюда нельзя — '
+      + 'они показаны только для справки. Изменения применяются после перезапуска сервера.<br>Файл: <code>'
+      + esc(d.settingsFile) + '</code> ' + (d.fileExists ? "(есть)" : "(будет создан)") + '</p>';
+    for (const r of d.settings) {
+      const src = '<span class="src ' + r.source + '">' + (SRC_RU[r.source] || r.source) + '</span>';
+      const label = '<label>' + esc(r.key) + (r.help ? '<small>' + esc(r.help) + '</small>' : '') + '</label>';
+      let field;
+      if (r.secret) {
+        field = '<span class="secret">' + (r.set ? "задан" : "не задан") + ' — только через флаг/env</span>';
+      } else if (!r.editable) {
+        field = '<span class="secret">' + esc(fmtVal(r.value)) + ' — не меняется отсюда</span>';
+      } else {
+        // поля из env/флага блокируем: файл их всё равно не переопределит
+        const locked = (r.source === "cli" || r.source === "env");
+        const dis = locked ? " disabled" : "";
+        const v = r.value == null ? "" : r.value;
+        if (r.choices) {
+          field = '<select data-key="' + r.key + '" data-init="' + esc(String(v)) + '"' + dis + '>'
+            + r.choices.map((c) => '<option' + (String(c) === String(v) ? " selected" : "") + '>' + esc(c) + '</option>').join("") + '</select>';
+        } else if (r.type === "bool") {
+          field = '<select data-key="' + r.key + '" data-init="' + (v ? "1" : "0") + '"' + dis + '>'
+            + '<option value="0"' + (v ? "" : " selected") + '>нет</option>'
+            + '<option value="1"' + (v ? " selected" : "") + '>да</option></select>';
+        } else {
+          field = '<input data-key="' + r.key + '" data-init="' + esc(String(v)) + '" value="' + esc(String(v)) + '"'
+            + (r.type === "int" || r.type === "float" ? ' inputmode="numeric"' : "") + dis + '>';
+        }
+      }
+      html += '<div class="srow">' + label + '<div>' + field + '</div>' + src + '</div>';
+    }
+    html += '<div class="bar"><button class="btn small" id="settSave">Сохранить</button>'
+      + '<span id="settMsg"></span></div>';
+    box.innerHTML = html;
+  } catch (e) {
+    box.innerHTML = '<div class="err">Не удалось загрузить настройки: ' + esc(String(e && e.message || e)) + '</div>';
+  } finally {
+    settingsBusy = false;
+  }
+}
+function fmtVal(v) { return v == null || v === "" ? "—" : String(v); }
+// делегирование: кнопка «Сохранить» переживает перерисовку панели
+$("diagSettings").onclick = async (e) => {
+  if (!e.target || e.target.id !== "settSave") return;
+  const msg = $("settMsg");
+  const changed = {};
+  document.querySelectorAll("#diagSettings [data-key]").forEach((el) => {
+    if (el.disabled) return;
+    const init = el.getAttribute("data-init");
+    let val = el.value;
+    if (String(val) !== String(init)) changed[el.getAttribute("data-key")] = val;
+  });
+  if (!Object.keys(changed).length) { msg.className = "note"; msg.textContent = "Нет изменений"; return; }
+  e.target.disabled = true;
+  msg.className = "note"; msg.textContent = "Сохраняю…";
+  try {
+    const r = await api("POST", "/settings", { settings: changed });
+    msg.className = "ok";
+    msg.textContent = "Сохранено: " + r.keys.join(", ") + ". Перезапустите сервер, чтобы применить.";
+  } catch (err) {
+    msg.className = "err"; msg.textContent = "Ошибка: " + String(err && err.message || err);
+  } finally {
+    e.target.disabled = false;
+  }
+};
+
 $("diagBtn").onclick = () => { $("diag").classList.toggle("open"); updateDiag(); };
 $("diagClose").onclick = () => $("diag").classList.remove("open");
 document.querySelectorAll("#diag .tabs [data-tab]").forEach((b) => b.onclick = () => {
