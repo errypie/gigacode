@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from typing import Any, Dict, List, Optional
 
 DEFAULT_SETTINGS_FILE = "~/.gigacode-serve/settings.json"
@@ -138,10 +139,18 @@ def save_file(path: str, data: Dict[str, Any]):
         v = _coerce(s, v)
         _validate(s, v)
         clean[k] = v
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(clean, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=os.path.dirname(path) or ".", delete=False
+    ) as f:
+        try:
+            json.dump(clean, f, ensure_ascii=False, indent=2)
+            f.close()
+            os.replace(f.name, path)
+        finally:
+            try:
+                os.unlink(f.name)
+            except FileNotFoundError:
+                pass
     return clean
 
 
@@ -151,16 +160,12 @@ def resolve(cli_explicit: Dict[str, Any], file_data: Dict[str, Any]) -> Dict[str
     for s in SPEC:
         if s.key in cli_explicit:
             val = cli_explicit[s.key]
-            src = "cli"
         elif s.env and os.environ.get(s.env) is not None:
             val = os.environ[s.env]
-            src = "env"
         elif s.key in file_data:
             val = file_data[s.key]
-            src = "file"
         else:
             val = s.default
-            src = "default"
         val = _coerce(s, val)
         _validate(s, val)
         out[s.key] = val

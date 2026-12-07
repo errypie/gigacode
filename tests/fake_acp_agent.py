@@ -102,6 +102,13 @@ def main():
     if "--acp" not in args:
         sys.stderr.write("expected --acp, got {!r}\n".format(args))
         sys.exit(2)
+    models = {
+        "currentModelId": "demo-fast",
+        "availableModels": [
+            {"modelId": "demo-fast", "name": "Demo Fast"},
+            {"modelId": "demo-quality", "name": "Demo Quality"},
+        ],
+    }
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -118,7 +125,7 @@ def main():
                 "protocolVersion": 1, "agentCapabilities": {"loadSession": True},
                 "agentInfo": {"name": "fake-gigacode", "version": "0.0.1"}, "authMethods": []}})
         elif m == "session/new":
-            send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": uuid.uuid4().hex, "modes": MODES}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": uuid.uuid4().hex, "modes": MODES, "models": models}})
         elif m == "session/prompt":
             threading.Thread(target=handle_prompt, args=(rid, p), daemon=True).start()
         elif m == "session/cancel":
@@ -128,6 +135,11 @@ def main():
             send({"jsonrpc": "2.0", "id": rid, "result": {}})
             update(p["sessionId"], {"sessionUpdate": "current_mode_update", "currentModeId": p.get("modeId")})
         elif m == "session/set_model":
+            model_id = p.get("modelId")
+            if not any(model["modelId"] == model_id for model in models["availableModels"]):
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Unknown model"}})
+                continue
+            models["currentModelId"] = model_id
             send({"jsonrpc": "2.0", "id": rid, "result": {}})
         elif rid is not None:
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found: " + m}})

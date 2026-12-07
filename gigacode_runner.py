@@ -99,6 +99,11 @@ def build_prompt(messages: List[dict], max_chars: int = DEFAULT_MAX_PROMPT_CHARS
     Если всё не влезает в max_chars, самые старые реплики отбрасываются
     (системные инструкции и последний вопрос сохраняются всегда).
     """
+    if not isinstance(messages, list) or any(
+        not isinstance(message, dict) or not isinstance(message.get("role", "user"), str)
+        for message in messages
+    ):
+        raise GigaCodeError("messages: ожидается список объектов со строковым role")
     system = "\n\n".join(
         _content_to_text(m.get("content")) for m in messages if m.get("role") in ("system", "developer")
     ).strip()
@@ -111,7 +116,7 @@ def build_prompt(messages: List[dict], max_chars: int = DEFAULT_MAX_PROMPT_CHARS
     if not dialog:
         raise GigaCodeError("Пустой запрос")
 
-    last_role, last_text = dialog[-1]
+    _, last_text = dialog[-1]
     history = dialog[:-1]
     if not history and not system:
         return last_text[:max_chars]
