@@ -28,6 +28,7 @@ import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Callable, List, Optional
 
@@ -141,6 +142,8 @@ class DesktopAuth:
         self._source: str = "none"       # file | self_refresh | none
         self._last_error: Optional[str] = None
         self._last_refresh_ms: Optional[int] = None
+        self._refresh_error: Optional[str] = None  # почему не удалось обновить по device_code
+        self._needs_login = False                  # бэкенд ждёт подтверждения входа в браузере
         self._stop = threading.Event()
         self._watcher: Optional[threading.Thread] = None
 
@@ -191,7 +194,21 @@ class DesktopAuth:
                 "credsFile": self.creds_file,
                 "lastRefreshAt": self._last_refresh_ms,
                 "lastError": self._last_error,
+                "refreshError": self._refresh_error,
+                "needsLogin": self._needs_login,
+                # ссылка нужна пользователю, чтобы подтвердить вход; показываем только когда она нужна
+                "loginUrl": self.login_url() if self._needs_login else None,
             }
+
+    def login_url(self) -> Optional[str]:
+        """Страница подтверждения входа для текущего device_code (как открывает десктоп)."""
+        if not self._device_code:
+            return None
+        base = self._api_base()
+        p = self._payload
+        ide = "{}/{}".format(p.get("plugin_name", "gigacode-desktop"), p.get("env_name", "linux"))
+        return "{}/connect?code={}&ide={}".format(base, self._device_code,
+                                                  urllib.parse.quote(ide, safe=""))
 
     def force_refresh(self) -> dict:
         with self._lock:
@@ -215,40 +232,59 @@ class DesktopAuth:
             return False  # срок неизвестен — считаем токен годным, обновимся по 401/требованию агента
         return time.time() >= self._expires_at - self.refresh_buffer
 
+    def _is_expired(self) -> bool:
+        return self._expires_at is not None and time.time() >= self._expires_at
+
     def _ensure_fresh(self):
         """Привести токен в годное состояние: файл → self-refresh → понятная ошибка. Под _lock."""
         prev = self._token
         # 1. Файл десктопа (desktop мог только что обновить токен)
         if self._load_from_file() and not self._needs_refresh():
+            self._refresh_error = None
+            self._needs_login = False
             self._after_change(prev, "file")
             return
         # 2. Сам обновляем по device_code
         if self.self_refresh == "auto" and self._device_code:
             try:
                 self._do_self_refresh()
+                self._refresh_error = None
+                self._needs_login = False
                 self._after_change(prev, "self_refresh")
                 return
             except CredentialsError as e:
+                self._refresh_error = str(e)
                 self._last_error = str(e)
                 self._log("self-refresh не удался: {}".format(e))
-        # 3. Есть хоть какой-то токен из файла — отдаём его (пусть протухающий), иначе ошибка
-        if self._token:
-            if self._needs_refresh():
-                self._log("отдаю токен, срок которого на исходе: обновить не удалось")
+                if self._needs_login:
+                    self._log("нужен вход в браузере: {}".format(self.login_url() or "?"))
+        # 3. Токен ещё не истёк (просто близко к сроку) — отдаём его. Истёкший не отдаём:
+        #    бэкенд всё равно ответит 401, а настоящая причина (почему не обновился) потеряется.
+        if self._token and not self._is_expired():
+            self._log("отдаю токен, срок которого на исходе: обновить не удалось")
             self._after_change(prev, self._source if self._source != "none" else "file")
             return
+        if self._token:
+            reason = self._refresh_error or (
+                "self-refresh выключен" if self.self_refresh != "auto" else "нет device_code")
+            raise CredentialsError("Токен в {} истёк, а обновить его не удалось: {}. {}".format(
+                self.creds_file, reason,
+                "Войдите по ссылке: {}".format(self.login_url()) if self._needs_login and self.login_url()
+                else "Откройте десктоп GigaCode или нажмите «Обновить токен» позже."))
         raise CredentialsError(self._last_error or self._no_token_hint())
 
     def _after_change(self, prev_token: Optional[str], source: str):
         self._source = source
+        if self._token and self._token != prev_token:
+            self._config = None  # новый токен — перечитать конфигурацию под него
+            self._last_refresh_ms = int(time.time() * 1000)
+            self._last_error = None
         if self._token and self._config is None:
             try:
                 self._config = self._load_config()
             except CredentialsError as e:
                 self._last_error = str(e)
         if self._token and self._token != prev_token:
-            self._last_refresh_ms = int(time.time() * 1000)
-            self._last_error = None
             if self.on_refresh:
                 try:
                     self.on_refresh(self._current_creds_unlocked())
@@ -380,14 +416,18 @@ class DesktopAuth:
         return [m.get("model") for m in chat.get("models", []) if isinstance(m, dict)] or None
 
     # --- внутреннее: self-refresh -----------------------------------------
-    def _auth_endpoint(self) -> str:
-        if self.auth_url:
-            return self.auth_url
+    def _api_base(self) -> str:
+        """https://host — корень бэкенда, выведенный из config-url."""
         base = self._resolve_config_url()
         for suffix in ("/api/v2/config", "/config"):
             if base.endswith(suffix):
-                return base[: -len(suffix)] + "/api/v2/auth/plugin"
-        return base.rstrip("/") + "/auth/plugin"
+                return base[: -len(suffix)]
+        return base.rstrip("/")
+
+    def _auth_endpoint(self) -> str:
+        if self.auth_url:
+            return self.auth_url
+        return self._api_base() + "/api/v2/auth/plugin"
 
     def _do_self_refresh(self):
         """POST device_code на /auth/plugin → свежий JWT. Бросает CredentialsError при неудаче."""
@@ -412,17 +452,37 @@ class DesktopAuth:
             with urllib.request.urlopen(req, timeout=30, context=self._ssl_ctx()) as r:
                 payload = json.loads(r.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
-            if e.code == 401:
-                raise CredentialsError("бэкенд требует вход в браузере (401) — откройте десктоп GigaCode")
-            raise CredentialsError("auth/plugin: HTTP {}".format(e.code))
+            err = self._error_code(e)
+            # authorization_pending / 401 / 403 — бэкенд ждёт подтверждения входа в браузере
+            self._needs_login = err in ("authorization_pending", "slow_down") or e.code in (401, 403) \
+                or (e.code == 400 and err in (None, "", "invalid_grant", "access_denied"))
+            raise CredentialsError("auth/plugin {}: HTTP {}{}{}".format(
+                url, e.code, " ({})".format(err) if err else "",
+                " — нужен вход в браузере" if self._needs_login else ""))
         except Exception as e:  # noqa: BLE001
-            raise CredentialsError("auth/plugin: {}".format(e))
+            raise CredentialsError("auth/plugin {}: {}".format(url, e))
         token = payload.get("access_token") if isinstance(payload, dict) else None
         if not isinstance(token, str) or not token:
-            raise CredentialsError("auth/plugin: в ответе нет access_token")
+            err = payload.get("error") if isinstance(payload, dict) else None
+            self._needs_login = err in ("authorization_pending", "slow_down")
+            raise CredentialsError("auth/plugin: в ответе нет access_token{}".format(
+                " ({})".format(err) if err else ""))
         self._set_token(token, expires_in=payload.get("expires_in"))
         self._config = None  # перечитаем конфигурацию под новый токен
         self._log("self-refresh: получен новый токен (живёт ~{}с)".format(payload.get("expires_in")))
+
+    @staticmethod
+    def _error_code(e: urllib.error.HTTPError) -> Optional[str]:
+        """Поле `error` из JSON-тела ошибки (OAuth-стиль). Тело в логи целиком не кладём."""
+        try:
+            data = json.loads(e.read().decode("utf-8", "replace") or "{}")
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(data, dict):
+            v = data.get("error") or data.get("code") or data.get("status")
+            if isinstance(v, (str, int)):
+                return str(v)[:60]
+        return None
 
     def _ssl_ctx(self):
         if self.insecure:
@@ -436,7 +496,8 @@ class DesktopAuth:
     def _watch_loop(self):
         # просыпаемся не реже буфера, иначе можем не успеть обновить токен до истечения
         interval = max(2.0, min(self.poll, self.refresh_buffer))
-        while not self._stop.wait(interval):
+        # пока ждём подтверждения входа в браузере — опрашиваем чаще, как десктоп
+        while not self._stop.wait(min(interval, 5.0) if self._needs_login else interval):
             try:
                 with self._lock:
                     has = bool(self._token)
@@ -455,3 +516,46 @@ class DesktopAuth:
             return os.stat(self.creds_file).st_mtime != self._file_mtime
         except OSError:
             return False
+
+
+def _main():
+    """Проверка без сервера: `python3 gigacode_auth.py [--insecure] [--config-url URL]`.
+
+    Печатает состояние токена и результат обновления по device_code. Секреты не печатает
+    (кроме ссылки входа — она нужна, чтобы подтвердить вход в браузере).
+    """
+    import argparse
+    ap = argparse.ArgumentParser(description="Проверка токена GigaCode и самообновления")
+    ap.add_argument("--creds-file", default=DEFAULT_CREDS_FILE)
+    ap.add_argument("--config-url")
+    ap.add_argument("--insecure", action="store_true",
+                    default=os.environ.get("NODE_TLS_REJECT_UNAUTHORIZED") == "0")
+    ap.add_argument("--wait-login", type=int, default=0, metavar="SEC",
+                    help="если нужен вход в браузере — ждать подтверждения столько секунд")
+    a = ap.parse_args()
+    auth = DesktopAuth(creds_file=a.creds_file, config_url=a.config_url, self_refresh="auto",
+                       insecure=a.insecure, log=lambda t: print("  [auth]", t, flush=True))
+    with auth._lock:
+        auth._load_from_file()
+        auth._expires_at = 0  # всегда пробуем обновиться, чтобы проверить device_code
+    try:
+        auth.credentials()
+    except CredentialsError as e:
+        print("ОШИБКА:", e)
+    deadline = time.time() + a.wait_login
+    while auth.status()["needsLogin"] and time.time() < deadline:
+        time.sleep(5)
+        try:
+            auth.force_refresh()
+        except CredentialsError:
+            pass
+    st = auth.status()
+    for k in ("tokenPresent", "source", "secondsLeft", "deviceCodePresent", "configUrl", "configLoaded",
+              "models", "login", "refreshError", "needsLogin", "loginUrl", "lastError"):
+        print("{:18} {}".format(k, st.get(k)))
+    print("ИТОГ:", "РАБОТАЕТ — токен обновлён без десктопа" if st["source"] == "self_refresh"
+          and st["configLoaded"] else "НЕ РАБОТАЕТ")
+
+
+if __name__ == "__main__":
+    _main()

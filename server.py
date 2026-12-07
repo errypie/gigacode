@@ -683,7 +683,7 @@ def main():
         auth.start_watcher()
         st = auth.status()
         print("config бэкенда: {}".format(st.get("configUrl") or DEFAULT_CONFIG_URL), flush=True)
-        if st["tokenPresent"]:
+        if st["tokenPresent"] and not st["expired"]:
             left = st["secondsLeft"]
             print("токен десктопа: есть ({}), истекает через {}; self-refresh: {}".format(
                 st["source"], "{} c".format(left) if left is not None else "срок неизвестен",
@@ -691,7 +691,10 @@ def main():
             if st["models"]:
                 print("модели бэкенда: {}".format(", ".join(str(m) for m in st["models"][:8])), flush=True)
         else:
-            print("ВНИМАНИЕ: токен десктопа не получен: {}".format(st.get("lastError")), flush=True)
+            print("ВНИМАНИЕ: токен не получен: {}".format(st.get("lastError")), flush=True)
+        if st.get("needsLogin") and st.get("loginUrl"):
+            print("Нужен вход: откройте в браузере и подтвердите (сервер подхватит токен сам):\n  {}".format(
+                st["loginUrl"]), flush=True)
 
     Handler.app = App(runner, manager, args.token, max(1, args.max_parallel), args.api_backend,
                       args.api_permission)

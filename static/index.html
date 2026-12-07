@@ -651,7 +651,8 @@ async function refreshAuth(force) {
     }
     const left = d.secondsLeft;
     let cls = "ok", label = "API: подключено, токен активен";
-    if (d.lastError) { cls = "bad"; label = "API: ошибка"; }
+    if (d.needsLogin) { cls = "warn"; label = "Нужен вход в браузере — жду подтверждения"; }
+    else if (d.lastError) { cls = "bad"; label = "API: ошибка"; }
     else if (!d.tokenPresent) { cls = "bad"; label = "Токен не получен"; }
     else if (d.expired) { cls = "bad"; label = "Токен истёк"; }
     else if (d.expiringSoon) { cls = "warn"; label = "Токен скоро истечёт"; }
@@ -669,8 +670,11 @@ async function refreshAuth(force) {
       ["Доступы (scope)", (d.scope && d.scope.join(", ")) || "—"],
       ["Файл токена", d.credsFile || "—"],
       ["Последнее обновление", d.lastRefreshAt ? new Date(d.lastRefreshAt).toLocaleTimeString() : "—"],
+      ["Самообновление: результат", d.refreshError || (d.source === "self_refresh" ? "успешно" : "—")],
     ];
     box.innerHTML = '<div class="big"><span class="dot ' + cls + '"></span>' + esc(label) + "</div>"
+      + (d.needsLogin && d.loginUrl ? '<p>Откройте ссылку, войдите и подтвердите доступ — сервер подхватит токен сам:<br>'
+          + '<a href="' + esc(d.loginUrl) + '" target="_blank" rel="noopener">' + esc(d.loginUrl.split("?")[0]) + ' (войти)</a></p>' : "")
       + '<div class="row"><button class="btn small" id="authRefresh">Обновить токен сейчас</button></div>'
       + "<dl>" + rows.map(([k, v]) => "<dt>" + esc(k) + "</dt><dd>" + esc(String(v)) + "</dd>").join("") + "</dl>"
       + (d.lastError ? '<div class="err">Последняя ошибка:\n' + esc(d.lastError) + "</div>" : "");
