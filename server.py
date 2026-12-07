@@ -43,9 +43,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import parse_qs, urlsplit
 
+import gigacode_settings as settings_mod
 from gigacode_auth import DEFAULT_CONFIG_URL, DesktopAuth
 from gigacode_runner import GigaCode, GigaCodeError, build_prompt
+from gigacode_settings import DEFAULT_SETTINGS_FILE, SPEC, SettingsError
 from sessions import PERMISSION_POLICIES, ApiError, SessionManager, run_once
+from types import SimpleNamespace
 
 
 def build_desktop_auth(args, base_command=None) -> Optional[DesktopAuth]:
@@ -53,8 +56,15 @@ def build_desktop_auth(args, base_command=None) -> Optional[DesktopAuth]:
     creds_file = os.path.expanduser(args.creds_file)
     if args.desktop_auth == "off":
         return None
-    if args.desktop_auth == "auto" and not os.path.exists(creds_file) and not args.config_file:
-        print("managed-режим выключен: файл токена {} не найден (--desktop-auth on — включить принудительно)"
+    # device_code можно задать напрямую или файлом (напр. ~/.gigacode/device_id от CLI) —
+    # тогда десктоп и его файл токена не нужны вовсе
+    device_code = getattr(args, "device_code", None) or None
+    device_code_file = getattr(args, "device_code_file", None) or None
+    has_dc = bool(device_code) or (device_code_file and os.path.exists(os.path.expanduser(device_code_file)))
+    if (args.desktop_auth == "auto" and not os.path.exists(creds_file)
+            and not args.config_file and not has_dc):
+        print("managed-режим выключен: нет файла токена {} и не задан device_code "
+              "(--desktop-auth on / --device-code-file ~/.gigacode/device_id — включить)"
               .format(creds_file), flush=True)
         return None
     headers = {}
@@ -63,11 +73,16 @@ def build_desktop_auth(args, base_command=None) -> Optional[DesktopAuth]:
         if not sep:
             raise SystemExit("--auth-header: ожидается 'Имя: значение', получено {!r}".format(h))
         headers[name.strip()] = value.strip()
+    seed = {"login": getattr(args, "login", None), "plugin_name": getattr(args, "plugin_name", None),
+            "plugin_version": args.plugin_version, "env_name": getattr(args, "env_name", None),
+            "env_version": getattr(args, "env_version", None)}
     return DesktopAuth(
         creds_file=creds_file, config_url=args.config_url or None, config_file=args.config_file or None,
         plugin_version=args.plugin_version or None, self_refresh=args.self_refresh,
         auth_url=args.auth_url or None, auth_headers=headers, insecure=args.insecure,
         refresh_buffer=args.token_refresh_buffer, base_command=base_command,
+        device_code=device_code, device_code_file=device_code_file, seed=seed,
+        locale=getattr(args, "locale", "ru"),
         log=lambda t: print("[auth] {}".format(t), flush=True))
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -81,12 +96,16 @@ CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 class App:
     def __init__(self, runner: GigaCode, manager: SessionManager, token: Optional[str], max_parallel: int,
-                 api_backend: str, api_permission: str):
+                 api_backend: str, api_permission: str, settings_file: str = "",
+                 cli_explicit: Optional[dict] = None, running: Optional[dict] = None):
         self.runner = runner
         self.manager = manager
         self.token = token
         self.api_backend = api_backend
         self.api_permission = api_permission
+        self.settings_file = settings_file
+        self.cli_explicit = cli_explicit or {}
+        self.running = running or {}
         self.slots = threading.BoundedSemaphore(max_parallel)
         self.max_parallel = max_parallel
         self.active = 0
@@ -299,6 +318,52 @@ class Handler(BaseHTTPRequestHandler):
         if auth is None:
             return self._json(200, {"enabled": False})
         return self._json(200, dict(enabled=True, **auth.status()))
+
+    @route("GET", "/settings")
+    def get_settings(self):
+        app = self.app
+        try:
+            file_data = settings_mod.load_file(app.settings_file)
+        except SettingsError as e:
+            file_data = {}
+            self.log_message("settings read error: %s", e)
+        sources = settings_mod.effective_sources(app.cli_explicit, file_data)
+        rows = settings_mod.public_view(app.running, sources)
+        # добавим значение из файла (для подсказки, что сохранено), секреты не раскрываем
+        for r in rows:
+            r["inFile"] = r["key"] in file_data
+        self._json(200, {"settingsFile": os.path.expanduser(app.settings_file),
+                         "fileExists": bool(file_data), "settings": rows,
+                         "note": "Изменения вступают в силу после перезапуска сервера. "
+                                 "Параметры из источника cli или env файл не переопределит."})
+
+    @route("POST", "/settings")
+    def post_settings(self):
+        app = self.app
+        body = self._read_json()
+        incoming = body.get("settings") if isinstance(body.get("settings"), dict) else body
+        if not isinstance(incoming, dict) or not incoming:
+            raise ApiError(400, "Ожидался объект настроек", "invalid_settings")
+        try:
+            file_data = settings_mod.load_file(app.settings_file)
+        except SettingsError:
+            file_data = {}
+        for k, v in incoming.items():
+            s = settings_mod.BY_KEY.get(k)
+            if not s:
+                raise ApiError(400, "Неизвестный параметр: {}".format(k), "unknown_setting")
+            if not s.editable:
+                raise ApiError(400, "Параметр {} нельзя менять из интерфейса".format(k), "setting_not_editable")
+            if v is None or v == "":
+                file_data.pop(k, None)   # пустое значение — убрать из файла (вернуться к умолчанию/env)
+            else:
+                file_data[k] = v
+        try:
+            saved = settings_mod.save_file(app.settings_file, file_data)
+        except SettingsError as e:
+            raise ApiError(400, str(e), "invalid_settings")
+        self._json(200, {"saved": True, "settingsFile": os.path.expanduser(app.settings_file),
+                         "keys": sorted(saved), "restartRequired": True})
 
     @route("POST", "/auth/refresh")
     def auth_refresh(self):
@@ -608,61 +673,52 @@ class Handler(BaseHTTPRequestHandler):
         self._sse("[DONE]")
 
 
-def main():
-    env = os.environ.get
+def build_argparser() -> argparse.ArgumentParser:
+    """argparse из SPEC: у каждого параметра default=SUPPRESS, чтобы в namespace попали только явные флаги."""
     ap = argparse.ArgumentParser(description="Живые сессии, веб-интерфейс и API для gigacode")
-    ap.add_argument("--host", default=env("GIGACODE_HOST", "127.0.0.1"))
-    ap.add_argument("--port", type=int, default=int(env("GIGACODE_PORT", "8765")))
-    ap.add_argument("--workdir", default=env("GIGACODE_WORKDIR", "./workspace"),
-                    help="каталог по умолчанию, где gigacode работает и может править файлы")
-    ap.add_argument("--cmd", default=None, help="команда запуска CLI (по умолчанию gigacode из PATH)")
-    ap.add_argument("--approval-mode", default=env("GIGACODE_APPROVAL_MODE", "auto-edit"),
-                    choices=["plan", "default", "auto-edit"])
-    ap.add_argument("--api-backend", default=env("GIGACODE_API_BACKEND", "acp"), choices=["acp", "cli"],
-                    help="как выполнять /api/chat и /v1: acp — через живую сессию (видно в UI), "
-                         "cli — старый вызов gigacode -p")
-    ap.add_argument("--api-permission", default=env("GIGACODE_API_PERMISSION", "reject"),
-                    choices=PERMISSION_POLICIES,
-                    help="что делать с запросами разрешений в /api/chat и /v1: reject (как в -p), "
-                         "allow, ask (ждать ответа в веб-интерфейсе)")
-    ap.add_argument("--timeout", type=float, default=float(env("GIGACODE_TIMEOUT", "1800")),
-                    help="предел одного запроса, с")
-    ap.add_argument("--permission-timeout", type=float, default=float(env("GIGACODE_PERMISSION_TIMEOUT", "1800")),
-                    help="сколько ждать ответа на запрос разрешения, с; потом — отказ")
-    ap.add_argument("--max-sessions", type=int, default=int(env("GIGACODE_MAX_SESSIONS", "16")))
-    ap.add_argument("--max-pending-prompts", type=int, default=int(env("GIGACODE_MAX_PENDING", "5")))
-    ap.add_argument("--idle-timeout", type=float, default=float(env("GIGACODE_IDLE_TIMEOUT", "1800")),
-                    help="закрывать простаивающие сессии без подписчиков через N секунд")
-    ap.add_argument("--max-parallel", type=int, default=int(env("GIGACODE_MAX_PARALLEL", "2")),
-                    help="только для --api-backend cli")
-    ap.add_argument("--token", default=env("GIGACODE_TOKEN"),
-                    help="если задан, API требует заголовок Authorization: Bearer <token>")
-    # --- managed-режим: токен десктопа для gigacode --acp (gigacode 26.11+) ---
-    ap.add_argument("--desktop-auth", default=env("GIGACODE_DESKTOP_AUTH", "auto"),
-                    choices=["auto", "on", "off"],
-                    help="передавать агенту токен десктопа: auto — если найден файл токена, on — всегда, off — нет")
-    ap.add_argument("--creds-file", default=env("GIGACODE_CREDS_FILE", "~/.gigacode-desktop/gigacode_token.json"),
-                    help="файл с JWT-токеном десктопа")
-    ap.add_argument("--config-url", default=env("GIGACODE_CONFIG_URL"),
-                    help="config-эндпоинт бэкенда (по умолчанию https://gigacode.ru/api/v2/config)")
-    ap.add_argument("--config-file", default=env("GIGACODE_CONFIG_FILE"),
-                    help="готовая конфигурация бэкенда (json) вместо запроса к config-эндпоинту")
-    ap.add_argument("--plugin-version", default=env("GIGACODE_PLUGIN_VERSION"),
-                    help="pluginVersion, напр. 26.11.164 (версия десктопа)")
-    ap.add_argument("--self-refresh", default=env("GIGACODE_SELF_REFRESH", "auto"), choices=["off", "auto"],
-                    help="auto (по умолчанию) — serve сам обновляет токен по device_code, десктоп держать "
-                         "не нужно; off — токен обновляет десктоп, serve только читает файл")
-    ap.add_argument("--auth-url", default=env("GIGACODE_AUTH_URL"),
-                    help="эндпоинт обновления токена (по умолчанию .../api/v2/auth/plugin рядом с config-url)")
-    ap.add_argument("--auth-header", action="append", default=[],
-                    help="доп. заголовок для запросов входа, в виде 'Имя: значение' (можно несколько раз)")
-    ap.add_argument("--insecure", action="store_true", default=env("GIGACODE_INSECURE") == "1",
-                    help="не проверять TLS-сертификат бэкенда (для корп. CA)")
-    ap.add_argument("--token-refresh-buffer", type=float,
-                    default=float(env("GIGACODE_TOKEN_REFRESH_BUFFER", "120")),
-                    help="обновлять токен за N секунд до истечения")
-    args = ap.parse_args()
+    ap.add_argument("--settings-file", default=DEFAULT_SETTINGS_FILE,
+                    help="файл настроек (JSON); умолчание {}".format(DEFAULT_SETTINGS_FILE))
+    ap.add_argument("--no-settings", action="store_true", help="не читать файл настроек")
+    ap.add_argument("--save-settings", action="store_true",
+                    help="записать итоговые настройки в файл и выйти")
+    for s in SPEC:
+        flag = "--" + s.key.replace("_", "-")
+        kw = {"dest": s.key, "default": argparse.SUPPRESS, "help": s.help}
+        if s.choices:
+            kw["choices"] = s.choices
+        if s.type == "bool":
+            kw["action"] = "store_true"
+        elif s.type == "list":
+            kw["action"] = "append"
+        elif s.type == "int":
+            kw["type"] = int
+        elif s.type == "float":
+            kw["type"] = float
+        ap.add_argument(flag, **kw)
+    return ap
 
+
+def main():
+    ap = build_argparser()
+    parsed = vars(ap.parse_args())
+    settings_file = parsed.pop("settings_file")
+    no_settings = parsed.pop("no_settings", False)
+    save_and_exit = parsed.pop("save_settings", False)
+    cli_explicit = {k: v for k, v in parsed.items() if k in settings_mod.BY_KEY}
+    try:
+        file_data = {} if no_settings else settings_mod.load_file(settings_file)
+        cfg_dict = settings_mod.resolve(cli_explicit, file_data)
+    except SettingsError as e:
+        raise SystemExit("Ошибка настроек: {}".format(e))
+    if save_and_exit:
+        saved = settings_mod.save_file(settings_file, cfg_dict)
+        print("Настройки записаны в {} ({} параметров)".format(os.path.expanduser(settings_file), len(saved)),
+              flush=True)
+        return
+    args = SimpleNamespace(**cfg_dict)
+
+    if file_data:
+        print("настройки из файла {}: {}".format(settings_file, ", ".join(sorted(file_data))), flush=True)
     if args.host not in ("127.0.0.1", "localhost", "::1") and not args.token:
         print("ВНИМАНИЕ: сервер открыт в сеть без --token — любой в сети сможет управлять агентом.", flush=True)
 
@@ -685,7 +741,7 @@ def main():
         print("config бэкенда: {}".format(st.get("configUrl") or DEFAULT_CONFIG_URL), flush=True)
         if st["tokenPresent"] and not st["expired"]:
             left = st["secondsLeft"]
-            print("токен десктопа: есть ({}), истекает через {}; self-refresh: {}".format(
+            print("токен: есть ({}), истекает через {}; self-refresh: {}".format(
                 st["source"], "{} c".format(left) if left is not None else "срок неизвестен",
                 args.self_refresh), flush=True)
             if st["models"]:
@@ -697,7 +753,8 @@ def main():
                 st["loginUrl"]), flush=True)
 
     Handler.app = App(runner, manager, args.token, max(1, args.max_parallel), args.api_backend,
-                      args.api_permission)
+                      args.api_permission, settings_file=settings_file, cli_explicit=cli_explicit,
+                      running=cfg_dict)
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     print("gigacode serve: http://{}:{}  (workdir: {})".format(args.host, args.port, workdir), flush=True)

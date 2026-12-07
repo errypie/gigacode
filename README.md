@@ -45,36 +45,68 @@ python3 server.py --workdir /путь/к/проекту
 
 С версии 26.11 `gigacode --acp` не входит в учётку сам — он ждёт токен и конфигурацию
 бэкенда от клиента (так делает десктоп). Без этого `session/new` молча висит. Сервер
-теперь передаёт токен десктопа сам: читает JWT из файла десктопа, подхватывает
-конфигурацию бэкенда, обновляет токен (живёт ~10 минут) и раздаёт его сессиям.
+получает токен сам: по `device_code` запрашивает свежий JWT (живёт ~10 минут), подхватывает
+конфигурацию бэкенда и раздаёт токен сессиям. **Десктоп держать включённым не нужно.**
+
+Источник `device_code` — любой из двух:
+- файл токена десктопа (`~/.gigacode-desktop/gigacode_token.json`) — `device_code` берётся из JWT;
+- либо напрямую: `--device-code-file ~/.gigacode/device_id` (файл CLI) или `--device-code <код>`.
+  Так десктоп не нужен совсем — нужен только один раз выполненный вход в браузере.
 
 | Флаг | Env | По умолчанию | Что делает |
 |---|---|---|---|
-| `--desktop-auth` | `GIGACODE_DESKTOP_AUTH` | auto | `auto` — включить, если найден файл токена; `on` — всегда; `off` — не передавать (старые версии CLI) |
-| `--creds-file` | `GIGACODE_CREDS_FILE` | `~/.gigacode-desktop/gigacode_token.json` | файл с JWT-токеном десктопа |
-| `--config-url` | `GIGACODE_CONFIG_URL` | авто | config-эндпоинт бэкенда; по умолчанию берётся из `configUrl.txt` рядом с бинарём (у корп. сборки — корпоративный URL), иначе публичный |
+| `--desktop-auth` | `GIGACODE_DESKTOP_AUTH` | auto | `auto` — включить, если есть файл токена или задан `device_code`; `on` — всегда; `off` — не передавать (старые версии CLI) |
+| `--device-code` | `GIGACODE_DEVICE_CODE` | — | `device_code` напрямую (секрет) |
+| `--device-code-file` | `GIGACODE_DEVICE_CODE_FILE` | — | файл с `device_code`, напр. `~/.gigacode/device_id` |
+| `--login` | `GIGACODE_LOGIN` | из токена | логин (email) в запросе токена |
+| `--plugin-name` | `GIGACODE_PLUGIN_NAME` | `cli` | имя клиента (как `ide=` в ссылке входа) |
+| `--env-name` | `GIGACODE_ENV_NAME` | `linux` | окружение: `linux` / `mac` / `win` |
+| `--env-version` | `GIGACODE_ENV_VERSION` | `1.0` | версия ОС (непустая — config требует claim) |
+| `--locale` | `GIGACODE_LOCALE` | `ru` | `ru` / `eng` |
+| `--creds-file` | `GIGACODE_CREDS_FILE` | `~/.gigacode-desktop/gigacode_token.json` | файл с JWT-токеном десктопа (если им пользуемся) |
+| `--config-url` | `GIGACODE_CONFIG_URL` | авто | config-эндпоинт; по умолчанию из `iss` токена → `configUrl.txt` рядом с бинарём → публичный |
 | `--config-file` | `GIGACODE_CONFIG_FILE` | — | готовая конфигурация бэкенда (json) вместо запроса |
-| `--plugin-version` | `GIGACODE_PLUGIN_VERSION` | из токена | напр. `26.11.164` |
-| `--self-refresh` | `GIGACODE_SELF_REFRESH` | auto | `auto` (по умолчанию) — сервер сам обновляет токен по `device_code`, десктоп держать не нужно; `off` — токен обновляет десктоп, сервер только читает файл |
+| `--plugin-version` | `GIGACODE_PLUGIN_VERSION` | `26.11.141` | напр. `26.11.164` |
+| `--self-refresh` | `GIGACODE_SELF_REFRESH` | auto | `auto` — сервер сам обновляет токен по `device_code`; `off` — только читать файл десктопа |
 | `--auth-url` | `GIGACODE_AUTH_URL` | `.../api/v2/auth/plugin` рядом с config-url | эндпоинт обновления токена |
 | `--auth-header` | — | — | доп. заголовок для входа, `'Имя: значение'` (можно несколько) |
 | `--insecure` | `GIGACODE_INSECURE=1` | выкл | не проверять TLS-сертификат бэкенда (корп. CA) |
 | `--token-refresh-buffer` | `GIGACODE_TOKEN_REFRESH_BUFFER` | 120 | обновлять токен за N секунд до истечения |
 
 ```bash
-# по умолчанию: сервер сам обновляет токен по device_code, десктоп держать не нужно,
-# config-url берётся из configUrl.txt рядом с бинарём:
+# без десктопа: device_code из файла CLI, сервер сам получает и обновляет токен.
+python3 server.py --workdir /путь \
+  --device-code-file ~/.gigacode/device_id \
+  --login you@sigma.sbrf.ru --plugin-name cli --env-name linux \
+  --config-url https://gigacode.sberbank.ru/api/v2/config --insecure
+
+# первый раз нужно один раз войти в браузере (Сбер ID) — командой `gigacode` или по ссылке
+# connect?code=<device_code>; дальше сервер обновляет токен сам, десктоп не нужен.
+
+# вариант с файлом десктопа (если он используется): всё берётся само.
 python3 server.py --workdir /путь
-
-# первый раз нужно один раз войти через десктоп (браузер, Сбер ID) — он создаст файл токена
-# с device_code; дальше сервер обновляет токен сам, десктоп можно закрыть.
-
-# если нужно, наоборот, чтобы токен обновлял только десктоп:
-python3 server.py --workdir /путь --self-refresh off
 ```
 
-Состояние токена: `GET /auth/status` (без самого токена — только срок, источник, модели).
-Принудительно обновить: `POST /auth/refresh`. То же видно в разделе «Диагностика».
+> Поля запроса токена должны совпадать с теми, что принял сервер: `plugin_name=cli`,
+> `env_name=linux`, **непустой** `env_version`, `locale=ru`. Пустое `env_version` → config
+> вернёт `400 missing required claims`. Проверить прямой путь без сервера — `gigacode_chat.py`.
+
+Состояние токена: `GET /auth/status` (без самого токена — срок, источник, модели, при
+необходимости ссылка входа). Принудительно обновить: `POST /auth/refresh`. То же в «Диагностике».
+
+### Настройки сервера (файл + веб)
+
+Параметры берутся по приоритету: **флаг → переменная окружения → файл → умолчание**.
+Файл — `~/.gigacode-serve/settings.json` (переопределяется `--settings-file`).
+
+```bash
+python3 server.py --save-settings --device-code-file ~/.gigacode/device_id --plugin-name cli  # записать и выйти
+python3 server.py --no-settings ...                                                            # не читать файл
+```
+
+Через API: `GET /settings` (значения и их источник; секреты — только факт наличия),
+`POST /settings` (меняет редактируемые не-секретные ключи; требует перезапуска сервера).
+Секреты (`token`, `device_code`, `auth_header`) через веб не отдаются и не меняются.
 
 ## API живых сессий (как у qwen serve)
 
