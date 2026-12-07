@@ -457,13 +457,19 @@ class DesktopAuth:
             raise CredentialsError("нет device_code для обновления")
         p = self._payload
         s = self.seed
-        # приоритет: явная «затравка» → claims текущего JWT → умолчание
+        # Сервер вписывает эти поля в JWT, а /config потом ТРЕБУЕТ их наличия
+        # (env_name, env_version, plugin_name, plugin_version). Пустые строки сервер
+        # отбрасывает → токен без claim → config даёт 400. Поэтому все четыре непустые.
+        # приоритет: явная «затравка» → claims текущего JWT → непустое умолчание
         body = json.dumps({
             "device_code": self._device_code,
-            "env_name": s.get("env_name") or p.get("env_name", "linux"),
-            "env_version": s.get("env_version") or p.get("env_version", ""),
-            "plugin_name": s.get("plugin_name") or p.get("plugin_name", "gigacode-desktop"),
-            "plugin_version": self.plugin_version or s.get("plugin_version") or p.get("plugin_version", ""),
+            "env_name": s.get("env_name") or p.get("env_name") or "linux",
+            "env_version": s.get("env_version") or p.get("env_version") or "1.0",
+            # имя клиента — как в ссылке входа (ide=cli/<os>): именно "cli", не "gigacode-cli".
+            # Если токен пришёл из файла десктопа — берём его plugin_name как есть.
+            "plugin_name": s.get("plugin_name") or p.get("plugin_name") or "cli",
+            "plugin_version": (self.plugin_version or s.get("plugin_version")
+                               or p.get("plugin_version") or "26.11.141"),
             "login": s.get("login") or p.get("login", "unknown-user"),
             "locale": self.locale,
         }).encode("utf-8")
@@ -574,6 +580,7 @@ def _main():
     ap.add_argument("--plugin-name", help="напр. gigacode-desktop или gigacode-cli")
     ap.add_argument("--plugin-version")
     ap.add_argument("--env-name", help="linux | mac | win")
+    ap.add_argument("--env-version", help="версия ОС (должна быть непустой — config требует claim)")
     ap.add_argument("--locale", default="ru")
     ap.add_argument("--insecure", action="store_true",
                     default=os.environ.get("NODE_TLS_REJECT_UNAUTHORIZED") == "0")
@@ -581,7 +588,8 @@ def _main():
                     help="если нужен вход в браузере — ждать подтверждения столько секунд")
     a = ap.parse_args()
     seed = {"login": a.login, "plugin_name": a.plugin_name,
-            "plugin_version": a.plugin_version, "env_name": a.env_name}
+            "plugin_version": a.plugin_version, "env_name": a.env_name,
+            "env_version": a.env_version}
     auth = DesktopAuth(creds_file=a.creds_file, config_url=a.config_url, auth_url=a.auth_url,
                        self_refresh="auto", insecure=a.insecure,
                        device_code=a.device_code, device_code_file=a.device_code_file,
