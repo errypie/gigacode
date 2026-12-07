@@ -115,6 +115,8 @@ class DesktopAuth:
                  refresh_buffer: float = DEFAULT_REFRESH_BUFFER, poll: float = DEFAULT_POLL,
                  on_refresh: Optional[Callable[[dict], None]] = None,
                  base_command: Optional[List[str]] = None,
+                 device_code: Optional[str] = None, device_code_file: Optional[str] = None,
+                 seed: Optional[dict] = None, locale: str = "ru",
                  log: Optional[Callable[[str], None]] = None):
         self.creds_file = os.path.expanduser(creds_file)
         # config-url определяется лениво (нужен токен для iss); явный аргумент имеет приоритет
@@ -129,12 +131,18 @@ class DesktopAuth:
         self.refresh_buffer = refresh_buffer
         self.poll = poll
         self.on_refresh = on_refresh
+        self.locale = locale
+        # «затравка» для self-refresh без токена десктопа: поля тела /auth/plugin,
+        # которые иначе берутся из payload готового JWT (login, env_name и т.п.)
+        self.seed = {k: v for k, v in (seed or {}).items() if v}
         self._log = log or (lambda _t: None)
 
         self._lock = threading.RLock()
         self._token: Optional[str] = None
         self._expires_at: Optional[float] = None  # unix-секунды
-        self._device_code: Optional[str] = None
+        # device_code можно задать напрямую (из флага или файла CLI ~/.gigacode/device_id),
+        # тогда десктоп и его токен не нужны вовсе
+        self._device_code: Optional[str] = device_code or self._read_device_code_file(device_code_file)
         self._payload: dict = {}
         self._config: Optional[dict] = None
         self._config_url_resolved: Optional[str] = None
@@ -146,6 +154,16 @@ class DesktopAuth:
         self._needs_login = False                  # бэкенд ждёт подтверждения входа в браузере
         self._stop = threading.Event()
         self._watcher: Optional[threading.Thread] = None
+
+    @staticmethod
+    def _read_device_code_file(path: Optional[str]) -> Optional[str]:
+        if not path:
+            return None
+        try:
+            code = open(os.path.expanduser(path), encoding="utf-8").read().strip()
+        except OSError:
+            return None
+        return code or None
 
     # --- публичное --------------------------------------------------------
     def start_watcher(self):
@@ -375,6 +393,10 @@ class DesktopAuth:
         iss = self._payload.get("iss")
         if isinstance(iss, str) and iss.startswith("https://"):
             resolved = iss.rstrip("/") + "/api/v2/config"
+        elif self.auth_url and self.auth_url.startswith("https://"):
+            # токена ещё нет (iss неизвестен), но дали явный auth-url — берём его хост
+            base = self.auth_url.split("/api/v2/auth/plugin")[0].rstrip("/")
+            resolved = base + "/api/v2/config"
         else:
             resolved = discover_config_url(self._base_command) or DEFAULT_CONFIG_URL
         self._config_url_resolved = resolved
@@ -434,14 +456,16 @@ class DesktopAuth:
         if not self._device_code:
             raise CredentialsError("нет device_code для обновления")
         p = self._payload
+        s = self.seed
+        # приоритет: явная «затравка» → claims текущего JWT → умолчание
         body = json.dumps({
             "device_code": self._device_code,
-            "env_name": p.get("env_name", "linux"),
-            "env_version": p.get("env_version", ""),
-            "plugin_name": p.get("plugin_name", "gigacode-desktop"),
-            "plugin_version": self.plugin_version or p.get("plugin_version", ""),
-            "login": p.get("login", "unknown-user"),
-            "locale": "ru",
+            "env_name": s.get("env_name") or p.get("env_name", "linux"),
+            "env_version": s.get("env_version") or p.get("env_version", ""),
+            "plugin_name": s.get("plugin_name") or p.get("plugin_name", "gigacode-desktop"),
+            "plugin_version": self.plugin_version or s.get("plugin_version") or p.get("plugin_version", ""),
+            "login": s.get("login") or p.get("login", "unknown-user"),
+            "locale": self.locale,
         }).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "application/json",
                    "User-Agent": "gigacode-serve"}
@@ -542,15 +566,31 @@ def _main():
     ap = argparse.ArgumentParser(description="Проверка токена GigaCode и самообновления")
     ap.add_argument("--creds-file", default=DEFAULT_CREDS_FILE)
     ap.add_argument("--config-url")
+    ap.add_argument("--auth-url", help="полный URL /api/v2/auth/plugin (если config-url не задан)")
+    # старт прямо от device_code — десктоп и его токен не нужны
+    ap.add_argument("--device-code", help="device_code напрямую (иначе берётся из токена десктопа)")
+    ap.add_argument("--device-code-file", help="файл с device_code, напр. ~/.gigacode/device_id")
+    ap.add_argument("--login", help="логин (email), для тела запроса")
+    ap.add_argument("--plugin-name", help="напр. gigacode-desktop или gigacode-cli")
+    ap.add_argument("--plugin-version")
+    ap.add_argument("--env-name", help="linux | mac | win")
+    ap.add_argument("--locale", default="ru")
     ap.add_argument("--insecure", action="store_true",
                     default=os.environ.get("NODE_TLS_REJECT_UNAUTHORIZED") == "0")
     ap.add_argument("--wait-login", type=int, default=0, metavar="SEC",
                     help="если нужен вход в браузере — ждать подтверждения столько секунд")
     a = ap.parse_args()
-    auth = DesktopAuth(creds_file=a.creds_file, config_url=a.config_url, self_refresh="auto",
-                       insecure=a.insecure, log=lambda t: print("  [auth]", t, flush=True))
+    seed = {"login": a.login, "plugin_name": a.plugin_name,
+            "plugin_version": a.plugin_version, "env_name": a.env_name}
+    auth = DesktopAuth(creds_file=a.creds_file, config_url=a.config_url, auth_url=a.auth_url,
+                       self_refresh="auto", insecure=a.insecure,
+                       device_code=a.device_code, device_code_file=a.device_code_file,
+                       seed=seed, locale=a.locale,
+                       plugin_version=a.plugin_version,
+                       log=lambda t: print("  [auth]", t, flush=True))
     with auth._lock:
-        auth._load_from_file()
+        if not auth._device_code:          # без явного device_code — пробуем файл десктопа
+            auth._load_from_file()
         auth._expires_at = 0  # всегда пробуем обновиться, чтобы проверить device_code
     try:
         auth.credentials()
