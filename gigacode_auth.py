@@ -175,11 +175,11 @@ class DesktopAuth:
         """Безопасная для показа сводка: без самого токена и device_code."""
         with self._lock:
             now = time.time()
-            left = int(self._expires_at - now) if self._expires_at else None
+            left = int(self._expires_at - now) if self._expires_at is not None else None
             return {
                 "tokenPresent": bool(self._token),
                 "source": self._source,
-                "expiresAt": int(self._expires_at * 1000) if self._expires_at else None,
+                "expiresAt": int(self._expires_at * 1000) if self._expires_at is not None else None,
                 "secondsLeft": left,
                 "expired": left is not None and left <= 0,
                 "expiringSoon": left is not None and 0 < left <= self.refresh_buffer,
@@ -454,8 +454,10 @@ class DesktopAuth:
         except urllib.error.HTTPError as e:
             err = self._error_code(e)
             # authorization_pending / 401 / 403 — бэкенд ждёт подтверждения входа в браузере
-            self._needs_login = err in ("authorization_pending", "slow_down") or e.code in (401, 403) \
-                or (e.code == 400 and err in (None, "", "invalid_grant", "access_denied"))
+            low = (err or "").lower()
+            self._needs_login = "authorization_pending" in low or "slow_down" in low \
+                or e.code in (401, 403) or (e.code == 400 and (not low or "invalid_grant" in low
+                                                                or "access_denied" in low))
             raise CredentialsError("auth/plugin {}: HTTP {}{}{}".format(
                 url, e.code, " ({})".format(err) if err else "",
                 " — нужен вход в браузере" if self._needs_login else ""))
@@ -475,13 +477,25 @@ class DesktopAuth:
     def _error_code(e: urllib.error.HTTPError) -> Optional[str]:
         """Поле `error` из JSON-тела ошибки (OAuth-стиль). Тело в логи целиком не кладём."""
         try:
-            data = json.loads(e.read().decode("utf-8", "replace") or "{}")
+            raw = e.read().decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             return None
+        try:
+            data = json.loads(raw or "{}")
+        except ValueError:
+            # не JSON — покажем начало текста ответа (без переводов строк), это подсказка от бэкенда
+            text = " ".join(raw.split())[:160]
+            return text or None
         if isinstance(data, dict):
-            v = data.get("error") or data.get("code") or data.get("status")
-            if isinstance(v, (str, int)):
-                return str(v)[:60]
+            parts = []
+            for k in ("error", "code", "status", "error_description", "message", "detail"):
+                v = data.get(k)
+                if isinstance(v, (str, int)) and str(v) not in parts:
+                    parts.append(str(v)[:120])
+            if parts:
+                return "; ".join(parts)[:200]
+            if data:
+                return "поля ответа: " + ", ".join(sorted(data)[:10])
         return None
 
     def _ssl_ctx(self):
