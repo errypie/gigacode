@@ -708,20 +708,28 @@ async function renderSettings() {
   settingsBusy = true;
   try {
     const d = await api("GET", "/settings");
-    let html = '<p class="note">Источник значения: флаг и env сильнее файла и переопределить их отсюда нельзя — '
-      + 'они показаны только для справки. Изменения применяются после перезапуска сервера.<br>Файл: <code>'
+    let html = '<p class="note">Заполни что нужно и нажми «Сохранить» — всё пишется в файл настроек, '
+      + 'больше вводить вручную не придётся. Секреты (токен, device_code) показываются как «задан/не задан», '
+      + 'значение не раскрывается; пустое поле секрета = не менять. Поля из флага или env заблокированы '
+      + '(файл их не переопределит). Изменения применяются после перезапуска сервера.<br>Файл: <code>'
       + esc(d.settingsFile) + '</code> ' + (d.fileExists ? "(есть)" : "(будет создан)") + '</p>';
     for (const r of d.settings) {
       const src = '<span class="src ' + r.source + '">' + (SRC_RU[r.source] || r.source) + '</span>';
       const label = '<label>' + esc(r.key) + (r.help ? '<small>' + esc(r.help) + '</small>' : '') + '</label>';
       let field;
-      if (r.secret) {
-        field = '<span class="secret">' + (r.set ? "задан" : "не задан") + ' — только через флаг/env</span>';
+      const lockedSrc = (r.source === "cli" || r.source === "env");
+      if (r.secret && r.editable && !lockedSrc) {
+        // секрет: поле-пароль, значение не показываем; пусто при сохранении = не менять
+        field = '<input type="password" data-key="' + r.key + '" data-secret="1" data-init="" value="" '
+          + 'placeholder="' + (r.set ? "задан — оставьте пустым, чтобы не менять" : "не задан") + '">';
+      } else if (r.secret) {
+        field = '<span class="secret">' + (r.set ? "задан" : "не задан")
+          + (lockedSrc ? " — из " + (SRC_RU[r.source] || r.source) : "") + '</span>';
       } else if (!r.editable) {
         field = '<span class="secret">' + esc(fmtVal(r.value)) + ' — не меняется отсюда</span>';
       } else {
         // поля из env/флага блокируем: файл их всё равно не переопределит
-        const locked = (r.source === "cli" || r.source === "env");
+        const locked = lockedSrc;
         const dis = locked ? " disabled" : "";
         const v = r.value == null ? "" : r.value;
         if (r.choices) {

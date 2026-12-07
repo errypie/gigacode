@@ -49,7 +49,7 @@ SPEC: List[Setting] = [
     Setting("max_pending_prompts", "int", 5, "GIGACODE_MAX_PENDING", help="очередь запросов на сессию"),
     Setting("idle_timeout", "float", 1800.0, "GIGACODE_IDLE_TIMEOUT", help="закрывать простаивающие сессии, с"),
     Setting("max_parallel", "int", 2, "GIGACODE_MAX_PARALLEL", help="только для api-backend cli"),
-    Setting("token", "str?", None, "GIGACODE_TOKEN", secret=True, editable=False,
+    Setting("token", "str?", None, "GIGACODE_TOKEN", secret=True, editable=True,
             help="Authorization: Bearer <token> для доступа к API (секрет)"),
     # --- managed-режим (токен десктопа) ---
     Setting("desktop_auth", "str", "auto", "GIGACODE_DESKTOP_AUTH", choices=["auto", "on", "off"],
@@ -64,8 +64,8 @@ SPEC: List[Setting] = [
             help="auto — сервер сам обновляет токен по device_code"),
     Setting("auth_url", "str?", None, "GIGACODE_AUTH_URL", help="эндпоинт обновления токена"),
     # --- старт self-refresh прямо от device_code (без десктопа) ---
-    Setting("device_code", "str?", None, "GIGACODE_DEVICE_CODE", secret=True, editable=False,
-            help="device_code напрямую (секрет; иначе берётся из токена десктопа)"),
+    Setting("device_code", "str?", None, "GIGACODE_DEVICE_CODE", secret=True, editable=True,
+            help="device_code напрямую (секрет; иначе берётся из device_code_file)"),
     Setting("device_code_file", "str", "~/.gigacode/device_id", "GIGACODE_DEVICE_CODE_FILE",
             help="файл с device_code (целевой путь без десктопа)"),
     Setting("login", "str?", None, "GIGACODE_LOGIN", help="логин (email) для запроса токена"),
