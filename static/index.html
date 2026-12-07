@@ -75,6 +75,7 @@ header select { padding: 5px 8px; border-radius: 10px; border: 0; background: va
 .wrap { max-width: 900px; margin: 0 auto; }
 #diag { width: 0; overflow: hidden; border-left: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; transition: width .15s; }
 #diag.open { width: min(420px, 50vw); flex-shrink: 0; }
+#diag.open.wide { width: min(560px, 70vw); }
 #diag .tabs { display: flex; gap: 4px; padding: 8px; border-bottom: 1px solid var(--border); }
 #diag .tabs button { border: 0; background: none; color: var(--muted); padding: 5px 10px; border-radius: 10px; font-weight: 500; }
 #diag .tabs button.on { background: var(--user); color: var(--accent); }
@@ -88,16 +89,20 @@ header select { padding: 5px 8px; border-radius: 10px; border: 0; background: va
 #diagAuth dt { color: var(--muted); } #diagAuth dd { margin: 0; word-break: break-all; }
 #diagAuth .err { color: #ef4444; white-space: pre-wrap; word-break: break-word; }
 #diagAuth .row { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
-#diagSettings { flex: 1; overflow: auto; padding: 12px; font-size: 13px; }
-#diagSettings .note { color: var(--muted); margin: 0 0 10px; }
-#diagSettings .srow { display: grid; grid-template-columns: max-content 1fr max-content; gap: 6px 10px; align-items: center; margin-bottom: 6px; }
-#diagSettings label { color: var(--fg); word-break: break-word; }
-#diagSettings label small { color: var(--muted); display: block; font-size: 11px; }
-#diagSettings input, #diagSettings select { background: var(--bg); color: var(--fg); border: 1px solid var(--muted); border-radius: 4px; padding: 4px 6px; font: inherit; width: 100%; box-sizing: border-box; }
-#diagSettings .src { font-size: 11px; color: var(--muted); white-space: nowrap; }
+#diagSettings { flex: 1; overflow: auto; padding: 14px; font-size: 13px; }
+#diagSettings .note { color: var(--muted); margin: 0 0 14px; line-height: 1.5; }
+#diagSettings .srow { margin-bottom: 14px; }
+#diagSettings .shead { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+#diagSettings .shead b { font-size: 13px; color: var(--fg); }
+#diagSettings .shelp { color: var(--muted); font-size: 11px; margin: 2px 0 5px; line-height: 1.4; }
+#diagSettings input, #diagSettings select { background: var(--bg); color: var(--fg); border: 1px solid var(--muted); border-radius: 6px; padding: 7px 9px; font: inherit; width: 100%; box-sizing: border-box; }
+#diagSettings input:focus, #diagSettings select:focus { outline: none; border-color: var(--accent); }
+#diagSettings input:disabled, #diagSettings select:disabled { opacity: .55; }
+#diagSettings .src { font-size: 11px; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
 #diagSettings .src.file { color: var(--info); } #diagSettings .src.cli, #diagSettings .src.env { color: var(--warn); }
-#diagSettings .secret { color: var(--muted); font-style: italic; }
-#diagSettings .bar { position: sticky; bottom: 0; background: var(--panel); padding: 10px 0 2px; display: flex; gap: 8px; align-items: center; }
+#diagSettings .secret { color: var(--muted); font-style: italic; display: block; padding: 6px 0; }
+#diagSettings .bar { position: sticky; bottom: -14px; background: var(--panel); padding: 12px 0; margin-top: 4px; display: flex; gap: 10px; align-items: center; border-top: 1px solid var(--border); }
+#diagSettings .bar #settMsg { font-size: 12px; line-height: 1.4; }
 #diagSettings .ok { color: #22c55e; } #diagSettings .err { color: #ef4444; }
 
 .msg { margin: 0 0 12px; display: flex; flex-direction: column; align-items: flex-start; }
@@ -629,8 +634,14 @@ function updateDiag() {
   $("diagBtn").textContent = "Диагностика" + (n ? " (" + n + ")" : "");
   if (!$("diag").classList.contains("open")) return;
   const pre = $("diagText"), auth = $("diagAuth"), sett = $("diagSettings");
+  $("diag").classList.toggle("wide", diagTab === "settings");
   if (diagTab === "auth") { pre.hidden = true; auth.hidden = false; sett.hidden = true; return refreshAuth(); }
-  if (diagTab === "settings") { pre.hidden = true; auth.hidden = true; sett.hidden = false; return renderSettings(); }
+  if (diagTab === "settings") {
+    pre.hidden = true; auth.hidden = true; sett.hidden = false;
+    // рисуем ОДИН раз при открытии: авто-перерисовка затёрла бы введённое в поля
+    if (!sett.dataset.loaded) renderSettings();
+    return;
+  }
   pre.hidden = false; auth.hidden = true; sett.hidden = true;
   if (!view) { pre.textContent = "(выберите сессию)"; return; }
   const stick = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
@@ -715,22 +726,20 @@ async function renderSettings() {
       + esc(d.settingsFile) + '</code> ' + (d.fileExists ? "(есть)" : "(будет создан)") + '</p>';
     for (const r of d.settings) {
       const src = '<span class="src ' + r.source + '">' + (SRC_RU[r.source] || r.source) + '</span>';
-      const label = '<label>' + esc(r.key) + (r.help ? '<small>' + esc(r.help) + '</small>' : '') + '</label>';
       let field;
       const lockedSrc = (r.source === "cli" || r.source === "env");
       if (r.secret && r.editable && !lockedSrc) {
         // секрет: поле-пароль, значение не показываем; пусто при сохранении = не менять
         field = '<input type="password" data-key="' + r.key + '" data-secret="1" data-init="" value="" '
-          + 'placeholder="' + (r.set ? "задан — оставьте пустым, чтобы не менять" : "не задан") + '">';
+          + 'placeholder="' + (r.set ? "задан — оставьте пустым, чтобы не менять" : "не задан, можно вписать") + '">';
       } else if (r.secret) {
         field = '<span class="secret">' + (r.set ? "задан" : "не задан")
-          + (lockedSrc ? " — из " + (SRC_RU[r.source] || r.source) : "") + '</span>';
+          + (lockedSrc ? " — из «" + (SRC_RU[r.source] || r.source) + "»" : "") + '</span>';
       } else if (!r.editable) {
         field = '<span class="secret">' + esc(fmtVal(r.value)) + ' — не меняется отсюда</span>';
       } else {
         // поля из env/флага блокируем: файл их всё равно не переопределит
-        const locked = lockedSrc;
-        const dis = locked ? " disabled" : "";
+        const dis = lockedSrc ? " disabled" : "";
         const v = r.value == null ? "" : r.value;
         if (r.choices) {
           field = '<select data-key="' + r.key + '" data-init="' + esc(String(v)) + '"' + dis + '>'
@@ -744,11 +753,15 @@ async function renderSettings() {
             + (r.type === "int" || r.type === "float" ? ' inputmode="numeric"' : "") + dis + '>';
         }
       }
-      html += '<div class="srow">' + label + '<div>' + field + '</div>' + src + '</div>';
+      html += '<div class="srow"><div class="shead"><b>' + esc(r.key) + '</b>' + src + '</div>'
+        + (r.help ? '<div class="shelp">' + esc(r.help) + '</div>' : '')
+        + field + '</div>';
     }
     html += '<div class="bar"><button class="btn small" id="settSave">Сохранить</button>'
+      + '<button class="btn small" id="settReload">Обновить</button>'
       + '<span id="settMsg"></span></div>';
     box.innerHTML = html;
+    box.dataset.loaded = "1";
   } catch (e) {
     box.innerHTML = '<div class="err">Не удалось загрузить настройки: ' + esc(String(e && e.message || e)) + '</div>';
   } finally {
@@ -758,6 +771,7 @@ async function renderSettings() {
 function fmtVal(v) { return v == null || v === "" ? "—" : String(v); }
 // делегирование: кнопка «Сохранить» переживает перерисовку панели
 $("diagSettings").onclick = async (e) => {
+  if (e.target && e.target.id === "settReload") { $("diagSettings").dataset.loaded = ""; renderSettings(); return; }
   if (!e.target || e.target.id !== "settSave") return;
   const msg = $("settMsg");
   const changed = {};
@@ -786,6 +800,7 @@ $("diagClose").onclick = () => $("diag").classList.remove("open");
 document.querySelectorAll("#diag .tabs [data-tab]").forEach((b) => b.onclick = () => {
   diagTab = b.dataset.tab;
   document.querySelectorAll("#diag .tabs [data-tab]").forEach((x) => x.classList.toggle("on", x === b));
+  if (diagTab === "settings") $("diagSettings").dataset.loaded = "";  // при входе на вкладку — свежая загрузка
   updateDiag();
 });
 setInterval(() => { if (view && view.stderr.length) updateDiag(); }, 2000);

@@ -328,8 +328,13 @@ class Handler(BaseHTTPRequestHandler):
             file_data = {}
             self.log_message("settings read error: %s", e)
         sources = settings_mod.effective_sources(app.cli_explicit, file_data)
-        rows = settings_mod.public_view(app.running, sources)
-        # добавим значение из файла (для подсказки, что сохранено), секреты не раскрываем
+        # для показа: активные значения, поверх — то, что сохранено в файле (но cli/env сильнее файла),
+        # чтобы после сохранения пользователь видел именно сохранённое, а не значение на старте
+        display = dict(app.running)
+        for k, v in file_data.items():
+            if sources.get(k) not in ("cli", "env"):
+                display[k] = v
+        rows = settings_mod.public_view(display, sources)
         for r in rows:
             r["inFile"] = r["key"] in file_data
         self._json(200, {"settingsFile": os.path.expanduser(app.settings_file),
